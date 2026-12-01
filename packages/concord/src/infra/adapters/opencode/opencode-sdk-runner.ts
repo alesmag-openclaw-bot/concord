@@ -14,6 +14,7 @@ import { RunInputMcpServer, RUN_TOOLS_MCP_SERVER_NAME } from "./run-input-mcp-se
 import { RunUpdateMcpServer } from "./run-update-mcp-server";
 import type { RunActivityEmitter } from "./run-activity-emitter";
 import { NoOpRunActivityEmitter } from "./run-activity-emitter";
+import { StallWatchdogPausingRunInput } from "./stall-watchdog-pausing-run-input";
 import {
   SessionStallWatchdog,
   ToolStreamStalledError,
@@ -677,12 +678,20 @@ export class OpencodeSdkRunner implements OpencodeRunner {
         );
         runUpdateServer.registerTools(toolsBackend);
         if (options.maxInputRounds > 0) {
-          const runInputServer = RunInputMcpServer.boundTo(this.runInput.requestRunInput, {
-            runId: options.runId,
-            consumerId: options.consumerId,
-            portAllocator: this.portAllocator,
-            backendFactory: this.runInput.mcpBackendFactory,
-          });
+          // ask_question blocks on a human for as long as the input-wait bound
+          // allows, with no session activity meanwhile. Wrap the port so the
+          // watchdog is paused for exactly that wait — otherwise the silent
+          // in-flight call is indistinguishable from a hung tool and the
+          // attempt is aborted as a tool stall after toolStallTimeoutMs.
+          const runInputServer = RunInputMcpServer.boundTo(
+            new StallWatchdogPausingRunInput(this.runInput.requestRunInput, watchdog),
+            {
+              runId: options.runId,
+              consumerId: options.consumerId,
+              portAllocator: this.portAllocator,
+              backendFactory: this.runInput.mcpBackendFactory,
+            },
+          );
           runInputServer.registerTools(toolsBackend);
         }
       }

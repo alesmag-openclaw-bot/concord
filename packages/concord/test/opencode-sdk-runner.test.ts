@@ -22,6 +22,7 @@ import type { RunMcpBackend, RunMcpBackendFactory } from "../src/infra/adapters/
 import type { RequestRunInput } from "../src/domain/ports/in/request-run-input";
 import type { RecordRunUpdate } from "../src/domain/ports/in/record-run-update";
 import type { RunUpdate } from "../src/domain/entities/run-update";
+import type { AnswerMap, FormDefinition } from "../src/domain/entities/run-form";
 
 class RecordingHandle implements OpencodeServerHandle {
   public killed = false;
@@ -1401,6 +1402,234 @@ describe("OpencodeSdkRunner model-stall retry", () => {
       await vi.advanceTimersByTimeAsync(2_000);
       await expectation;
       expect(client.calls).toHaveLength(1);
+      expect(handle.killed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// An event subscription the test feeds by hand, standing in for the opencode
+// SSE stream: every pushed frame reaches the runner's activity consumer (and
+// through it the stall watchdog) on the next microtask checkpoint.
+class PushableEventSubscription implements OpencodeEventSubscription {
+  private readonly queue: OpencodeEvent[] = [];
+  private closed = false;
+  private notify: (() => void) | null = null;
+
+  public push(event: OpencodeEvent): void {
+    this.queue.push(event);
+    this.notify?.();
+  }
+
+  public get events(): AsyncGenerator<OpencodeEvent> {
+    return this.stream();
+  }
+
+  public close(): void {
+    this.closed = true;
+    this.notify?.();
+  }
+
+  private async *stream(): AsyncGenerator<OpencodeEvent> {
+    while (!this.closed) {
+      const next = this.queue.shift();
+      if (next !== undefined) {
+        yield next;
+        continue;
+      }
+      await new Promise<void>((resolve) => {
+        this.notify = resolve;
+      });
+      this.notify = null;
+    }
+  }
+}
+
+// A prompt client whose in-flight prompt hangs until the test completes it, or
+// rejects with the attempt signal's reason when the watchdog aborts it — the
+// observable behaviour of a real session blocked on a pending ask_question call.
+class ParkedPromptClient implements OpencodePromptClient {
+  public readonly calls: AbortSignal[] = [];
+  public readonly interrupts: string[] = [];
+  private complete: ((value: unknown) => void) | null = null;
+  public constructor(private readonly subscription: OpencodeEventSubscription) {}
+  public async createSession(_directory: string, _options: OpencodeRunnerOptions): Promise<string> {
+    return "session-fake";
+  }
+  public async interrupt(sessionId: string): Promise<void> {
+    this.interrupts.push(sessionId);
+  }
+  public prompt(
+    _sessionId: string,
+    _prompt: string,
+    _options: OpencodeRunnerOptions,
+    _schema?: object,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    this.calls.push(signal as AbortSignal);
+    return new Promise<unknown>((resolve, reject) => {
+      this.complete = resolve;
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }
+  public completePrompt(value: unknown): void {
+    this.complete?.(value);
+  }
+  public async subscribeEvents(_directory: string): Promise<OpencodeEventSubscription> {
+    return this.subscription;
+  }
+}
+
+// The run-input port as the dispatcher wires it in production: ask_question
+// parks on the human until the form is answered.
+class ParkingRequestRunInput implements RequestRunInput {
+  public readonly requests: Array<{ runId: string; definition: FormDefinition }> = [];
+  private answerWith: ((answers: AnswerMap) => void) | null = null;
+  public request(runId: string, definition: FormDefinition): Promise<AnswerMap> {
+    this.requests.push({ runId, definition });
+    return new Promise<AnswerMap>((resolve) => {
+      this.answerWith = resolve;
+    });
+  }
+  public answer(answers: AnswerMap): void {
+    this.answerWith?.(answers);
+  }
+}
+
+function sessionEvent(type: string): OpencodeEvent {
+  return { type, properties: { sessionID: "session-fake" } };
+}
+
+describe("OpencodeSdkRunner stall watchdog vs ask_question", () => {
+  function askQuestionArgs(): unknown {
+    return {
+      prompt: "Which lever for the wait?",
+      fields: [{ key: "lever", label: "Lever", inputType: "text", defaultValue: "A" }],
+    };
+  }
+
+  function buildRunner(port: number, wiring: { requestRunInput: RequestRunInput; recordRunUpdate: RecordRunUpdate; mcpBackendFactory: RunMcpBackendFactory }): { runner: OpencodeSdkRunner; handle: RecordingHandle; subscription: PushableEventSubscription; client: ParkedPromptClient } {
+    const handle = new RecordingHandle(port);
+    const subscription = new PushableEventSubscription();
+    const client = new ParkedPromptClient(subscription);
+    const factory = new FakeClientFactory(client as unknown as FakePromptClient);
+    // threshold 1s, tool stall 5s, cumulative idle budget 60s
+    const runner = new OpencodeSdkRunner(new FakeSpawner(handle), factory as unknown as OpencodeClientFactory, () => port, wiring, noopLogger, undefined, 1_000, 5_000, 60_000);
+    return { runner, handle, subscription, client };
+  }
+
+  const scopeOptions: OpencodeRunnerOptions = { agentId: "scope", modelId: "zai-coding-plan/glm-5.2", runId: "run-1", consumerId: "c-1", maxInputRounds: 1 };
+
+  it("keeps the attempt alive while ask_question waits for a human past the tool-stall window, and completes once answered", async () => {
+    vi.useFakeTimers();
+    try {
+      const requestRunInput = new ParkingRequestRunInput();
+      const backendFactory = new CapturingBackendFactory();
+      const { runner, handle, subscription, client } = buildRunner(44070, {
+        requestRunInput,
+        recordRunUpdate: new StubRecordRunUpdate(),
+        mcpBackendFactory: backendFactory,
+      });
+
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", scopeOptions, controller.signal);
+      let settled: "resolved" | "rejected" | null = null;
+      outcome.then(() => { settled = "resolved"; }, () => { settled = "rejected"; });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.calls).toHaveLength(1);
+
+      // opencode dispatches the ask_question MCP tool and the call parks on the
+      // operator — the production incident: a pending form, then 15 silent
+      // minutes, then "tool stream appeared stalled".
+      subscription.push(sessionEvent("session.tool.called"));
+      const askQuestion = backendFactory.backend.tools.get("ask_question");
+      expect(askQuestion).toBeDefined();
+      const toolCall = askQuestion!.handler(askQuestionArgs());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestRunInput.requests).toHaveLength(1);
+
+      // Four tool-stall windows of total session silence: no abort.
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(settled).toBeNull();
+      expect(client.calls[0]!.aborted).toBe(false);
+
+      // The operator answers; the tool result goes back and the turn completes.
+      requestRunInput.answer({ lever: "A" });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(toolCall).resolves.toMatchObject({ isError: false });
+      subscription.push(sessionEvent("session.tool.success"));
+      client.completePrompt("done");
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(outcome).resolves.toBeUndefined();
+      expect(handle.killed).toBe(true);
+      expect(backendFactory.backend.closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still aborts a genuinely hung tool with ToolStreamStalledError when no input wait is in progress", async () => {
+    vi.useFakeTimers();
+    try {
+      const { runner, handle, subscription, client } = buildRunner(44071, {
+        requestRunInput: new ParkingRequestRunInput(),
+        recordRunUpdate: new StubRecordRunUpdate(),
+        mcpBackendFactory: new CapturingBackendFactory(),
+      });
+
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", scopeOptions, controller.signal);
+      const expectation = expect(outcome).rejects.toThrow(/opencode tool stream appeared stalled/);
+
+      await vi.advanceTimersByTimeAsync(0);
+      // a bash tool is dispatched and then goes silent — nobody is waiting on a human
+      subscription.push(sessionEvent("session.tool.called"));
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5_001);
+      await expectation;
+
+      expect(client.calls[0]!.aborted).toBe(true);
+      expect(handle.killed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes tool-stall detection after the input wait ends, so a tool that hangs post-answer is still caught", async () => {
+    vi.useFakeTimers();
+    try {
+      const requestRunInput = new ParkingRequestRunInput();
+      const backendFactory = new CapturingBackendFactory();
+      const { runner, handle, subscription, client } = buildRunner(44072, {
+        requestRunInput,
+        recordRunUpdate: new StubRecordRunUpdate(),
+        mcpBackendFactory: backendFactory,
+      });
+
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", scopeOptions, controller.signal);
+      const expectation = expect(outcome).rejects.toThrow(/opencode tool stream appeared stalled/);
+
+      await vi.advanceTimersByTimeAsync(0);
+      subscription.push(sessionEvent("session.tool.called"));
+      const askQuestion = backendFactory.backend.tools.get("ask_question");
+      expect(askQuestion).toBeDefined();
+      void askQuestion!.handler(askQuestionArgs());
+      await vi.advanceTimersByTimeAsync(0);
+
+      // parked far past the tool-stall window, then answered
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(client.calls[0]!.aborted).toBe(false);
+      requestRunInput.answer({ lever: "A" });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // the answer never produces a tool.success and nothing else happens: a
+      // genuine hang now, caught one fresh window after the wait ended
+      await vi.advanceTimersByTimeAsync(5_001);
+      await expectation;
+      expect(client.calls[0]!.aborted).toBe(true);
       expect(handle.killed).toBe(true);
     } finally {
       vi.useRealTimers();

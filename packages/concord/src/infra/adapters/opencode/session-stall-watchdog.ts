@@ -33,6 +33,19 @@ import type { OpencodeEvent } from "./opencode-sdk-runner";
 // so the watchdog DOES abort the attempt there with a ToolStreamStalledError,
 // surfacing the hang as a fast, diagnosable failure instead of waiting out the
 // run timeout.
+//
+// One in-flight tool is NOT a hang, however long it stays silent: the per-run
+// ask_question tool blocks until a human submits the form, and opencode emits
+// no session event while it waits. Observed in production as a scoping run
+// that asked the operator a question and was killed 15 minutes later with
+// "tool stream appeared stalled" while its form was still pending — the exact
+// opposite of the run-input contract (a user may take up to a full day to
+// answer; the execution clock is paused through PausableRunTimeout and the MCP
+// timeout is sized to the input-wait bound). So the runner brackets every
+// ask_question call with beginInputWait()/endInputWait(), and while an input
+// wait is in progress this watchdog neither aborts nor accounts idle time. The
+// run's own input-wait bound (RunInputTimeoutAbortReason) is what ends an
+// unanswered question.
 
 // opencode event types that bracket tool execution, from the OpenCode 2.x
 // V2Event union (https://opencode.ai/docs/api): `session.tool.called` when a
@@ -108,6 +121,9 @@ export interface StallWatchdogSnapshot {
   readonly toolStallTimeoutMs: number;
   readonly cumulativeModelIdleMs: number;
   readonly maxCumulativeModelIdleMs: number;
+  // True while an ask_question call is parked on a human. A large idleMs next
+  // to it is an expected wait, not a hang.
+  readonly awaitingInput: boolean;
 }
 
 // Minimal handle the watchdog needs to abort the in-flight prompt attempt. The
@@ -115,6 +131,15 @@ export interface StallWatchdogSnapshot {
 // the watchdog only ever aborts it, never reads its signal.
 export interface StallAbortTarget {
   abort(reason?: unknown): void;
+}
+
+// The slice of the watchdog the ask_question wiring needs: bracket a human
+// input wait so stall detection is suspended for exactly that period. Kept as
+// an interface so the run-input decorator depends on the contract, not on the
+// concrete watchdog.
+export interface InputWaitAwareStallWatchdog {
+  beginInputWait(): void;
+  endInputWait(): void;
 }
 
 export interface StallWatchdogDeps {
@@ -137,7 +162,7 @@ export class TimeoutStallScheduler implements StallScheduler {
   }
 }
 
-export class SessionStallWatchdog {
+export class SessionStallWatchdog implements InputWaitAwareStallWatchdog {
   private readonly clock: () => number;
   private readonly scheduler: StallScheduler;
   private readonly logger: Logger;
@@ -160,6 +185,13 @@ export class SessionStallWatchdog {
   // contributes nothing further.
   private cumulativeModelIdleMs = 0;
   private idleEpisodeAccountedMs = 0;
+
+  // True between beginInputWait() and endInputWait(): the ask_question tool is
+  // parked on a human and the session is silent by design. Owned exclusively by
+  // that pair — deliberately NOT reset by beginAttempt, because a retried
+  // prompt attempt can start while the previous attempt's question is still
+  // pending server-side; only disarm (run end) clears it outright.
+  private awaitingInput = false;
 
   public constructor(
     modelIdleThresholdMs: number,
@@ -201,6 +233,7 @@ export class SessionStallWatchdog {
     this.pendingTools = 0;
     this.cumulativeModelIdleMs = 0;
     this.idleEpisodeAccountedMs = 0;
+    this.awaitingInput = false;
   }
 
   public beginAttempt(target: StallAbortTarget): void {
@@ -216,6 +249,37 @@ export class SessionStallWatchdog {
   public endAttempt(): void {
     this.attempt = null;
     this.clearTimer();
+  }
+
+  // Marks the start of a human input wait (the ask_question tool has been
+  // invoked and now blocks on the operator). While the wait is in progress
+  // onFire() neither aborts nor accounts idle time: a silent session is the
+  // expected state, not a stall, and the run's own input-wait bound is what
+  // ends an unanswered question. Inert while disarmed — there is nothing to
+  // protect and no timer to keep alive.
+  public beginInputWait(): void {
+    if (!this.armed) {
+      return;
+    }
+    this.awaitingInput = true;
+  }
+
+  // Marks the end of a human input wait (the form was answered, or the wait
+  // was aborted). The idle clock restarts from now — mirroring
+  // PausableRunTimeout.resume(), which restarts the execution clock with its
+  // remaining budget — so the question's silence can never be charged against
+  // the tool-stall window or the cumulative model-idle budget of whatever the
+  // agent does next. Inert while disarmed.
+  public endInputWait(): void {
+    if (!this.armed) {
+      return;
+    }
+    this.awaitingInput = false;
+    this.lastActivityAt = this.clock();
+    this.idleEpisodeAccountedMs = 0;
+    if (this.attempt !== null) {
+      this.schedule();
+    }
   }
 
   public observe(event: OpencodeEvent): void {
@@ -250,6 +314,19 @@ export class SessionStallWatchdog {
 
   private onFire(): void {
     if (!this.armed || this.attempt === null) {
+      return;
+    }
+    // The ask_question tool is parked on a human: the session is silent by
+    // design, so neither the tool-stall window nor the model-idle budget may
+    // run. Keep re-arming so detection resumes on endInputWait() and a debug
+    // heartbeat keeps the parked run visible in the logs.
+    if (this.awaitingInput) {
+      this.logger.debug("opencode-runner", "run input wait in progress; stall detection paused", {
+        idleMs: this.clock() - this.lastActivityAt,
+        pendingTools: this.pendingTools,
+        lastEventType: this.lastEventType,
+      });
+      this.schedule();
       return;
     }
     const idleMs = this.clock() - this.lastActivityAt;
@@ -345,6 +422,7 @@ export class SessionStallWatchdog {
       toolStallTimeoutMs: this.toolStallTimeoutMs,
       cumulativeModelIdleMs: this.cumulativeModelIdleMs,
       maxCumulativeModelIdleMs: this.maxCumulativeModelIdleMs,
+      awaitingInput: this.awaitingInput,
     };
   }
 
