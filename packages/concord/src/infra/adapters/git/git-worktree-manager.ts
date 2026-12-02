@@ -273,8 +273,12 @@ export class GitWorktreeManager implements WorktreeManager {
    * 3. If the worktree is dirty (modified or untracked files — typical for a
    *    run that was aborted mid-work), `git stash push -u` with a descriptive
    *    message on the repo's SHARED stash first, so the work stays recoverable
-   *    after the checkout is gone. If stashing fails, SKIP the removal rather
-   *    than destroy uncommitted work.
+   *    after the checkout is gone. If the stash fails because the checkout
+   *    holds unresolved merge conflicts (the one state `git stash` cannot
+   *    capture by design), stage everything and commit onto the worktree's
+   *    own checked-out branch instead — the conflicted files, markers and
+   *    all, stay recoverable on that local branch. If both preservation
+   *    paths fail, SKIP the removal rather than destroy uncommitted work.
    * 4. `git worktree remove` (falling back to `--force`, then to a direct
    *    filesystem teardown, matching {@link remove}).
    *
@@ -303,6 +307,7 @@ export class GitWorktreeManager implements WorktreeManager {
         return { status: "skipped", reason: `could not inspect worktree status: ${describeCause(cause)}` };
       }
       let stashed = false;
+      let rescued = false;
       if (porcelain.trim().length > 0) {
         try {
           await this.runner.run(
@@ -310,13 +315,18 @@ export class GitWorktreeManager implements WorktreeManager {
             ["stash", "push", "-u", "-m", `${GitWorktreeManager.STASH_PREFIX}: ${note}`],
             opts,
           );
-        } catch (cause) {
-          return {
-            status: "skipped",
-            reason: `worktree is dirty and stashing failed; kept to avoid losing uncommitted work: ${describeCause(cause)}`,
-          };
+          stashed = true;
+        } catch (stashCause) {
+          const conflictRescued = await this.rescueConflictedState(worktreePath, note, opts, porcelain);
+          if (conflictRescued) {
+            rescued = true;
+          } else {
+            return {
+              status: "skipped",
+              reason: `worktree is dirty and preserving it failed (stash: ${describeCause(stashCause)}); kept to avoid losing uncommitted work`,
+            };
+          }
         }
-        stashed = true;
       }
       // Run the removal from the primary when we know it: git accepts
       // `worktree remove <path>` from any worktree of the repo, but driving
@@ -334,9 +344,42 @@ export class GitWorktreeManager implements WorktreeManager {
           await fsRemove(worktreePath);
         }
       }
-      return { status: "removed", stashed };
+      return { status: "removed", stashed, rescued };
     } catch (cause) {
       return { status: "skipped", reason: describeCause(cause) };
+    }
+  }
+
+  /**
+   * Preservation fallback for worktrees whose checkout holds unresolved
+   * merge conflicts: `git stash push` refuses unmerged paths by design, so
+   * the only lossless preservation is staging everything (conflict markers
+   * included) and committing onto the worktree's own checked-out branch.
+   * Returns true when the rescue commit landed, false when the worktree is
+   * not conflicted or the commit failed (the caller keeps the worktree).
+   */
+  private async rescueConflictedState(
+    worktreePath: string,
+    note: string,
+    options: WorktreeOperationOptions,
+    porcelain: string,
+  ): Promise<boolean> {
+    const hasUnmergedPaths = porcelain
+      .split("\n")
+      .some((line) => line.length >= 2 && line.slice(0, 2).includes("U"));
+    if (!hasUnmergedPaths) {
+      return false;
+    }
+    try {
+      await this.runner.run(worktreePath, ["add", "-A"], options);
+      await this.runner.run(
+        worktreePath,
+        ["commit", "-m", `${GitWorktreeManager.STASH_PREFIX}: rescue commit of conflicted worktree (${note})`],
+        options,
+      );
+      return true;
+    } catch {
+      return false;
     }
   }
 

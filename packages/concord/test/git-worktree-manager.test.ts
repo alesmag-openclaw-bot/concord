@@ -4,7 +4,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 
-import { GitWorktreeManager } from "../src/infra/adapters/git/git-worktree-manager";
+import { GitWorktreeManager, ChildProcessGitRunner } from "../src/infra/adapters/git/git-worktree-manager";
 import type { GithubRepoEntry } from "../src/infra/adapters/producers/github/github-repos-context";
 
 let tempRoot: string;
@@ -215,7 +215,7 @@ describe("GitWorktreeManager", () => {
     const manager = new GitWorktreeManager();
     const target = await manager.ensureForExistingBranch(entry, "feature/safe-clean");
     const outcome = await manager.safeRemove(target, "run test-1 finished");
-    expect(outcome).toEqual({ status: "removed", stashed: false });
+    expect(outcome).toEqual({ status: "removed", stashed: false, rescued: false });
     expect(fs.existsSync(target)).toBe(false);
     // git's bookkeeping no longer lists it
     const listed = git(primaryDir, "worktree", "list", "--porcelain");
@@ -232,12 +232,75 @@ describe("GitWorktreeManager", () => {
     fs.writeFileSync(path.join(target, "README.md"), "# changed\n");
     fs.writeFileSync(path.join(target, "untracked.txt"), "scratch\n");
     const outcome = await manager.safeRemove(target, "run test-2 finished");
-    expect(outcome).toEqual({ status: "removed", stashed: true });
+    expect(outcome).toEqual({ status: "removed", stashed: true, rescued: false });
     expect(fs.existsSync(target)).toBe(false);
     // The uncommitted work survives on the shared stash with the descriptive
     // note, recoverable by a human afterwards.
     const stashList = git(primaryDir, "stash", "list");
     expect(stashList).toContain("concord-worktree-cleanup: run test-2 finished");
+  });
+
+  it("safeRemove rescue-commits a conflicted worktree before removing it", async () => {
+    ensureBranchOnRemote(primaryDir, "feature/safe-conflict");
+    const manager = new GitWorktreeManager();
+    const target = await manager.ensureForExistingBranch(entry, "feature/safe-conflict");
+    // Reproduce the orphan the 2026-12-02 disk cleanup found: a checkout with
+    // unresolved merge conflicts, the one dirty state `git stash` cannot
+    // capture. Merge main into the branch with a conflicting change.
+    fs.writeFileSync(path.join(target, "README.md"), "branch version\n");
+    git(target, "config", "user.email", "test@concord.dev");
+    git(target, "config", "user.name", "Test");
+    git(target, "add", "README.md");
+    git(target, "commit", "-m", "branch change");
+    fs.writeFileSync(path.join(primaryDir, "README.md"), "main version\n");
+    git(primaryDir, "add", "README.md");
+    git(primaryDir, "commit", "-m", "main change");
+    git(primaryDir, "push", "origin", "main");
+    let mergeFailed = false;
+    try {
+      git(target, "merge", "origin/main");
+    } catch {
+      mergeFailed = true;
+    }
+    expect(mergeFailed).toBe(true);
+
+    const outcome = await manager.safeRemove(target, "run test-conflict finished");
+    expect(outcome).toEqual({ status: "removed", stashed: false, rescued: true });
+    expect(fs.existsSync(target)).toBe(false);
+
+    // The conflicted state survives verbatim on the branch: the rescue commit
+    // exists and carries the conflict markers in the conflicted file.
+    const rescue = git(primaryDir, "log", "--format=%H %s", "-1", "feature/safe-conflict");
+    expect(rescue).toContain("concord-worktree-cleanup: rescue commit of conflicted worktree");
+    const blob = git(primaryDir, "show", "feature/safe-conflict:README.md");
+    expect(blob).toContain("<<<<<<<");
+    expect(blob).toContain(">>>>>>>");
+  });
+
+  it("safeRemove keeps a dirty non-conflicted worktree when the stash fails and no conflict can be rescued", async () => {
+    ensureBranchOnRemote(primaryDir, "feature/safe-stash-fail");
+    const manager = new GitWorktreeManager();
+    const target = await manager.ensureForExistingBranch(entry, "feature/safe-stash-fail");
+    fs.writeFileSync(path.join(target, "README.md"), "# changed\n");
+    // Sabotage only the stash: a dirty-but-mergeable worktree whose stash
+    // fails has no conflict to rescue, so both preservation paths are
+    // exhausted and the worktree must be kept, not destroyed.
+    const real = new ChildProcessGitRunner();
+    const sabotagingRunner = {
+      run: async (cwd: string, args: readonly string[]): Promise<void> => {
+        if (args[0] === "stash") {
+          throw new Error("git stash push exited with 1: error: could not write index");
+        }
+        await real.run(cwd, args);
+      },
+      capture: async (cwd: string, args: readonly string[]): Promise<string> => real.capture(cwd, args),
+    };
+    const sabotaged = new GitWorktreeManager(sabotagingRunner as never, {});
+    const outcome = await sabotaged.safeRemove(target, "run test-stash-fail finished");
+    expect(outcome.status).toBe("skipped");
+    expect(outcome.status === "skipped" && outcome.reason).toContain("kept to avoid losing uncommitted work");
+    expect(fs.existsSync(target)).toBe(true);
+    expect(fs.readFileSync(path.join(target, "README.md"), "utf-8")).toBe("# changed\n");
   });
 
   it("safeRemove reports absent when nothing exists at the path", async () => {
