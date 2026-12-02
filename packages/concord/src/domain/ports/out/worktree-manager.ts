@@ -15,7 +15,9 @@ export interface WorktreeOperationOptions {
  *
  * - `removed`: the worktree is gone from disk and from git's bookkeeping.
  *   `stashed` records whether uncommitted changes were preserved in the
- *   shared stash first.
+ *   shared stash first; `rescued` records whether a conflicted state (which
+ *   `git stash` cannot capture) was preserved as a commit on the worktree's
+ *   own branch instead.
  * - `absent`: nothing existed at the path; there was nothing to do.
  * - `skipped`: the worktree was deliberately left in place, with a
  *   human-readable reason (it is the repo's main checkout, it is dirty and
@@ -24,7 +26,7 @@ export interface WorktreeOperationOptions {
  *   retry later.
  */
 export type SafeWorktreeRemovalOutcome =
-  | { readonly status: "removed"; readonly stashed: boolean }
+  | { readonly status: "removed"; readonly stashed: boolean; readonly rescued: boolean }
   | { readonly status: "absent" }
   | { readonly status: "skipped"; readonly reason: string };
 

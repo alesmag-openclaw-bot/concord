@@ -3,6 +3,7 @@ import {
   type FieldDefinition,
   type AnswerMap,
   type FormStatus,
+  type FormImage,
 } from "../../../../../domain/entities/run-form";
 
 interface StoredFieldOption {
@@ -17,10 +18,20 @@ interface StoredFieldOption {
   readonly defaultValue: unknown;
 }
 
+interface StoredFormImage {
+  readonly label: string;
+  readonly dataUrl: string;
+}
+
 interface StoredDefinition {
   readonly prompt: string;
   readonly fields: readonly StoredFieldOption[];
   readonly context?: string;
+  /**
+   * Optional so rows written before images existed (which lack the key) load
+   * with an empty list — the mapper is the version boundary for this shape.
+   */
+  readonly images?: readonly StoredFormImage[];
 }
 
 export class FormV1 {
@@ -54,6 +65,7 @@ export class FormV1 {
       new Date(this.createdAt),
       this.answeredAt === null ? null : new Date(this.answeredAt),
       typeof definition.context === "string" ? definition.context : "",
+      toDomainImages(definition.images),
     );
   }
 
@@ -62,6 +74,7 @@ export class FormV1 {
       prompt: form.prompt,
       fields: form.fields.map(toStoredField),
       ...(form.context.length > 0 ? { context: form.context } : {}),
+      ...(form.images.length > 0 ? { images: form.images.map(toStoredImage) } : {}),
     };
     return new FormV1(
       form.id,
@@ -143,4 +156,17 @@ function toStoredField(field: FieldDefinition): StoredFieldOption {
         : undefined,
     defaultValue: field.defaultValue,
   };
+}
+
+function toDomainImages(stored: readonly StoredFormImage[] | undefined): FormImage[] {
+  if (!Array.isArray(stored)) {
+    return [];
+  }
+  return stored
+    .filter((image) => typeof image.label === "string" && typeof image.dataUrl === "string")
+    .map((image) => ({ label: image.label, dataUrl: image.dataUrl }));
+}
+
+function toStoredImage(image: FormImage): StoredFormImage {
+  return { label: image.label, dataUrl: image.dataUrl };
 }

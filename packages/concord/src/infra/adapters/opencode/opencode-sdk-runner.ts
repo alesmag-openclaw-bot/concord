@@ -690,6 +690,7 @@ export class OpencodeSdkRunner implements OpencodeRunner {
               consumerId: options.consumerId,
               portAllocator: this.portAllocator,
               backendFactory: this.runInput.mcpBackendFactory,
+              workingDirectory: directory,
             },
           );
           runInputServer.registerTools(toolsBackend);

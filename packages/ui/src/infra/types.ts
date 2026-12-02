@@ -161,6 +161,11 @@ export type AnswerValueDto = string | string[];
 
 export type AnswerMapDto = Record<string, AnswerValueDto>;
 
+export interface FormImageDto {
+  readonly label: string;
+  readonly dataUrl: string;
+}
+
 export interface RunFormDto {
   readonly id: string;
   readonly runId: string;
@@ -170,6 +175,7 @@ export interface RunFormDto {
   readonly prompt: string;
   readonly context: string;
   readonly fields: readonly FieldDefinitionDto[];
+  readonly images: readonly FormImageDto[];
   readonly answers: AnswerMapDto | null;
   readonly createdAt: string;
   readonly answeredAt: string | null;

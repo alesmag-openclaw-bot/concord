@@ -15,6 +15,7 @@ export {
   type AnswerValue,
   type AnswerMap,
   type FormDefinition,
+  type FormImage,
 } from "./domain/entities/run-form";
 
 export { type EventTemplateDescriptor, type EventTemplateEmission, type FieldOption } from "./domain/event-template";
@@ -468,6 +469,7 @@ export {
   type AnswerValueDto,
   type AnswerMapDto,
   type RunFormDto,
+  type FormImageDto,
   type RunUpdateDto,
   type EventTemplateDto,
   type FieldOptionDto,

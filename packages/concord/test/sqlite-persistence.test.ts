@@ -329,6 +329,74 @@ describe("sqlite form repository", () => {
     await database.close();
   });
 
+  it("round-trips a form with images, preserving label and data URL", async () => {
+    const temp = newTempDb();
+    const database = new SqliteDatabase(temp.path);
+    const formRepository = new SqliteFormRepository(database);
+
+    const form = new RunForm(
+      "form-img-1",
+      "run-1",
+      "c-1",
+      1,
+      "Which layout?",
+      [{ key: "plan", label: "Layout", inputType: "select", options: ["A", "B"], allowOther: false, defaultValue: "A" }],
+      "PENDING",
+      null,
+      new Date("2026-12-02T10:00:00Z"),
+      null,
+      "Two mock variants below.",
+      [
+        { label: "Option A — two-pane layout", dataUrl: "data:image/png;base64,AAAA" },
+        { label: "Option B — single column", dataUrl: "data:image/jpeg;base64,BBBB" },
+      ],
+    );
+    await formRepository.save(form);
+
+    const restored = await formRepository.getById("form-img-1");
+    expect(restored.images).toEqual([
+      { label: "Option A — two-pane layout", dataUrl: "data:image/png;base64,AAAA" },
+      { label: "Option B — single column", dataUrl: "data:image/jpeg;base64,BBBB" },
+    ]);
+
+    await database.close();
+  });
+
+  it("loads a pre-images row (no images key in the stored definition) with an empty image list", async () => {
+    const temp = newTempDb();
+    const database = new SqliteDatabase(temp.path);
+    const formRepository = new SqliteFormRepository(database);
+
+    // A row shaped exactly like pre-2026-12 storage: definition JSON without
+    // an images key. Inserted raw to pin the mapper's backward compatibility.
+    const legacy = {
+      prompt: "Pick a strategy",
+      fields: [{ key: "note", label: "Note", inputType: "text", defaultValue: "" }],
+    };
+    database
+      .prepare(
+        "INSERT INTO run_forms (version, id, run_id, consumer_id, round, status, definition, answers, created_at, answered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "v1",
+        "form-legacy-1",
+        "run-1",
+        "c-1",
+        1,
+        "ANSWERED",
+        JSON.stringify(legacy),
+        JSON.stringify({ note: "ok" }),
+        "2026-07-06T09:00:00.000Z",
+        "2026-07-06T09:05:00.000Z",
+      );
+
+    const restored = await formRepository.getById("form-legacy-1");
+    expect(restored.images).toEqual([]);
+    expect(restored.prompt).toBe("Pick a strategy");
+
+    await database.close();
+  });
+
   it("writes the v1 version tag for each form row", async () => {
     const temp = newTempDb();
     const database = new SqliteDatabase(temp.path);
