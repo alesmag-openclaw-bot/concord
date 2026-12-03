@@ -29,7 +29,11 @@ export class ReplayEventInteractor implements ReplayEvent {
       source.type,
       source.payload,
     );
-    await this.sink.emit(replayed);
+    // Serves the Events page's replay request. emitDetached stores the event
+    // and prepares the matching runs before resolving but executes their
+    // handlers on the dispatcher's detached track, so the response does not
+    // wait for a run that may last tens of minutes (see EmitEventInteractor).
+    await this.sink.emitDetached(replayed);
     return replayed;
   }
 }

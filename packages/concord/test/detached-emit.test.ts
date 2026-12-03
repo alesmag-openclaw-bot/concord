@@ -6,9 +6,18 @@ import { Consumer } from "../src/domain/entities/consumer";
 import type { Handler } from "../src/domain/ports/out/handler";
 import type { Result } from "../src/domain/result";
 import { success } from "../src/domain/result";
+import type { ContextResolveError } from "../src/domain/exceptions/errors";
 import type { EventHandlerError } from "../src/domain/exceptions/errors";
+import type { ContextResolver } from "../src/domain/ports/out/context-resolver";
 import { AbortRunInteractor } from "../src/domain/interactors/abort-run-interactor";
+import { EmitEventInteractor } from "../src/domain/interactors/emit-event-interactor";
+import { EmitEventTemplateInteractor } from "../src/domain/interactors/emit-event-template-interactor";
+import { ReplayEventInteractor } from "../src/domain/interactors/replay-event-interactor";
 import { SignalEventInteractor } from "../src/domain/interactors/signal-event-interactor";
+import { RawJsonEventTemplate } from "../src/infra/adapters/event-templates/raw-json-event-template";
+import { InMemoryEventTemplateRegistry } from "../src/infra/adapters/registry/in-memory-event-template-registry";
+import { REPLAY_PRODUCER_ID } from "../src/infra/adapters/replay/replay-producer-id";
+import { RAWJSON } from "../src/infra/adapters/producers/websocket/websocket-producer";
 import { InMemoryEventStore } from "../src/infra/adapters/stores/in-memory-event-store";
 import { InMemoryRunRepository } from "../src/infra/adapters/stores/in-memory-run-repository";
 import { InMemoryProducerStateRepository } from "../src/infra/adapters/stores/in-memory-producer-state-repository";
@@ -72,8 +81,11 @@ class EmittingThenHangingHandler implements Handler<unknown> {
 
 interface Fixture {
   readonly sink: SignalEventInteractor;
+  readonly eventStore: InMemoryEventStore;
   readonly runRepository: InMemoryRunRepository;
   readonly consumerRegistry: InMemoryConsumerRegistry;
+  readonly idGenerator: SequentialIdGenerator;
+  readonly clock: FixedClock;
   readonly producer: InlineProducer;
   readonly abort: AbortRunInteractor;
 }
@@ -124,7 +136,7 @@ function buildFixture(): Fixture {
   });
   void producer.start(sink);
   const abort = new AbortRunInteractor(runRepository, abortRegistry, observer);
-  return { sink, runRepository, consumerRegistry, producer, abort };
+  return { sink, eventStore, runRepository, consumerRegistry, idGenerator, clock, producer, abort };
 }
 
 async function listRunsByState(repository: InMemoryRunRepository, state: RunState): Promise<Run<unknown>[]> {
@@ -262,6 +274,143 @@ describe("InlineProducer emit does not block the emitting run on downstream cons
       const aborted = await listRunsByState(runRepository, "ABORTED");
       return aborted.find((r) => r.id === sourceRun.id) ?? undefined;
     });
+
+    await abortDownstream(fixture, downstreamHandler);
+  });
+});
+
+// The raw-JSON template resolves its descriptor without reading a context, so
+// a resolver that refuses every call proves the emitter never needs one.
+class UnusedContextResolver implements ContextResolver {
+  public async resolve<T>(
+    _requester: { readonly kind: "producer" | "consumer"; readonly id: string },
+    _name: string,
+    _guard: (value: unknown) => value is T,
+  ): Promise<Result<{ context: T; secrets: Record<string, string> }, ContextResolveError>> {
+    throw new Error("the request-facing emitters must not resolve a context here");
+  }
+}
+
+type Settled<T> = { readonly outcome: "resolved"; readonly value: T } | { readonly outcome: "hung" };
+
+// Races the promise against the deadline and reports which side won, so a
+// test can assert "returned" without a hang being reported as a timeout of
+// the whole test.
+async function settleWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<Settled<T>> {
+  const hung = new Promise<{ readonly outcome: "hung" }>((resolve) => {
+    setTimeout(() => resolve({ outcome: "hung" }), timeoutMs);
+  });
+  return Promise.race([
+    promise.then((value) => ({ outcome: "resolved" as const, value })),
+    hung,
+  ]);
+}
+
+// Time budget for "must return promptly" on the request-facing emitters. An
+// emit reached over HTTP — the dashboard's Add Event form, the CLI's `event
+// emit`, the Events page's replay — is answered by a browser or by a tunnel
+// that gives up on the response long before an agent run ends (Cloudflare
+// drops an origin response that has not started after 100 s), while a spec
+// implementation runs for tens of minutes. Before the fix the response waited
+// for the run, so every long request surfaced as a timeout while its run was
+// in fact under way, inviting a resubmission.
+const EMIT_DEADLINE_MS = 2_000;
+
+// Asserts the contract the three request-facing emitters share once their
+// call has returned: the event is stored, exactly one run was prepared for
+// it, that run reached the parked handler, and it is still RUNNING (the
+// handler never resolves on its own) — the response did not wait for it.
+async function expectDispatchedButStillRunning(
+  fixture: Fixture,
+  handler: HangingHandler,
+  eventId: string,
+): Promise<void> {
+  const stored = await fixture.eventStore.getById(eventId);
+  expect(stored.id).toBe(eventId);
+  const runs = await fixture.runRepository.listByEventId(eventId, { limit: 10, offset: 0 });
+  expect(runs.items).toHaveLength(1);
+  expect(runs.items[0]?.consumerId).toBe("downstream");
+  await pollFor(async () => (handler.calls.length === 1 ? handler.calls[0] : undefined));
+  const running = await listRunsByState(fixture.runRepository, "RUNNING");
+  expect(running.some((r) => r.event.id === eventId)).toBe(true);
+}
+
+describe("Request-facing emitters do not block the caller on the dispatched run", () => {
+  it("EmitEventInteractor.emit returns the descriptor while the matching run is still in flight", async () => {
+    const fixture = buildFixture();
+    const downstreamHandler = new HangingHandler(successfulOutcome());
+    fixture.consumerRegistry.register(
+      new Consumer<unknown>("downstream", new TypeRule("request"), downstreamHandler, [], []),
+    );
+    const emit = new EmitEventInteractor(fixture.sink, fixture.idGenerator, fixture.clock);
+
+    const outcome = await settleWithin(emit.emit("request", { n: 1 }, "web-ui"), EMIT_DEADLINE_MS);
+    expect(outcome.outcome).toBe("resolved");
+    if (outcome.outcome !== "resolved") {
+      throw new Error("emit did not return within the deadline");
+    }
+    expect(outcome.value.type).toBe("request");
+    expect(outcome.value.producerId).toBe("web-ui");
+    expect(outcome.value.payload).toEqual({ n: 1 });
+
+    await expectDispatchedButStillRunning(fixture, downstreamHandler, outcome.value.id);
+
+    await abortDownstream(fixture, downstreamHandler);
+  });
+
+  it("EmitEventTemplateInteractor.emit returns the descriptor while the matching run is still in flight", async () => {
+    const fixture = buildFixture();
+    const downstreamHandler = new HangingHandler(successfulOutcome());
+    fixture.consumerRegistry.register(
+      new Consumer<unknown>("downstream", new TypeRule(RAWJSON), downstreamHandler, [], []),
+    );
+    const registry = new InMemoryEventTemplateRegistry();
+    registry.register(new RawJsonEventTemplate());
+    const emit = new EmitEventTemplateInteractor(
+      registry,
+      fixture.sink,
+      fixture.idGenerator,
+      fixture.clock,
+      new UnusedContextResolver(),
+    );
+
+    const outcome = await settleWithin(
+      emit.emit("raw-json", { json: JSON.stringify({ eventId: "pevt-1", hello: "world" }) }),
+      EMIT_DEADLINE_MS,
+    );
+    expect(outcome.outcome).toBe("resolved");
+    if (outcome.outcome !== "resolved") {
+      throw new Error("emit did not return within the deadline");
+    }
+    expect(outcome.value.type).toBe(RAWJSON);
+    expect(outcome.value.producerId).toBe("web-ui");
+    expect(outcome.value.producerEventId).toBe("pevt-1");
+
+    await expectDispatchedButStillRunning(fixture, downstreamHandler, outcome.value.id);
+
+    await abortDownstream(fixture, downstreamHandler);
+  });
+
+  it("ReplayEventInteractor.replay returns the replayed event while the matching run is still in flight", async () => {
+    const fixture = buildFixture();
+    const downstreamHandler = new HangingHandler(successfulOutcome());
+    fixture.consumerRegistry.register(
+      new Consumer<unknown>("downstream", new TypeRule("request"), downstreamHandler, [], []),
+    );
+    const source = new Event<unknown>("evt-source", "p-1", "pevt-source", NOW, "request", { n: 1 });
+    await fixture.eventStore.save(source);
+    const replay = new ReplayEventInteractor(fixture.eventStore, fixture.sink, fixture.idGenerator, fixture.clock);
+
+    const outcome = await settleWithin(replay.replay(source.id), EMIT_DEADLINE_MS);
+    expect(outcome.outcome).toBe("resolved");
+    if (outcome.outcome !== "resolved") {
+      throw new Error("replay did not return within the deadline");
+    }
+    expect(outcome.value.id).not.toBe(source.id);
+    expect(outcome.value.producerId).toBe(REPLAY_PRODUCER_ID);
+    expect(outcome.value.type).toBe("request");
+
+    await expectDispatchedButStillRunning(fixture, downstreamHandler, outcome.value.id);
 
     await abortDownstream(fixture, downstreamHandler);
   });
