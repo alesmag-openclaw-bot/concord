@@ -92,6 +92,9 @@ function makeTarget(): { abort: ReturnType<typeof vi.fn>; reason: unknown } {
 const TOOL_CALLED = "session.tool.called";
 const TOOL_SUCCESS = "session.tool.success";
 const TEXT_DELTA = "session.text.delta";
+// OpenCode emits this when an agent turn starts — including the turn a
+// background-job completion notification starts on its own.
+const EXECUTION_STARTED = "session.execution.started";
 
 describe("SessionStallWatchdog", () => {
   it("does NOT abort when the model is idle past the threshold; emits a heartbeat and keeps waiting", () => {
@@ -298,6 +301,147 @@ describe("SessionStallWatchdog", () => {
     clock.now = 1_000_000;
     scheduler.fire();
     expect(target.abort).not.toHaveBeenCalled();
+  });
+
+  it("does NOT abort or count idle while background work is pending, with no tool in flight", () => {
+    const clock: FakeClock = { now: 0 };
+    const scheduler = new FakeScheduler();
+    // cumulative budget 120s: two idle windows would abort a dead provider
+    const { watchdog, logger } = makeWatchdog(60_000, clock, scheduler, undefined, 180_000, 120_000);
+
+    watchdog.arm();
+    const target = makeTarget();
+    watchdog.beginAttempt(target);
+    // The agent backgrounded a shell command — tool.called is matched by an
+    // immediate tool.success, so no tool is in flight — and ended its turn to
+    // wait for it. OpenCode starts the agent again when the job completes.
+    watchdog.observe(event(TOOL_CALLED));
+    watchdog.observe(event(TOOL_SUCCESS));
+    watchdog.beginBackgroundWork();
+
+    // many idle windows pass with no session activity at all — an integration
+    // suite or a batch of exploration subagents can run for well over the
+    // model-idle budget
+    for (let t = 60_000; t <= 24 * 60 * 60 * 1000; t += 60_000) {
+      clock.now = t;
+      scheduler.fire();
+    }
+    expect(target.abort).not.toHaveBeenCalled();
+    expect(logger.warnings).toHaveLength(0);
+    expect(watchdog.snapshot()).toMatchObject({ backgroundWork: true, pendingTools: 0, cumulativeModelIdleMs: 0 });
+  });
+
+  it("does not count a background-work wait toward the cumulative model-idle budget, and applies the budget again afterwards", () => {
+    const clock: FakeClock = { now: 0 };
+    const scheduler = new FakeScheduler();
+    // cumulative budget 120s: two idle windows would abort a dead provider
+    const { watchdog } = makeWatchdog(60_000, clock, scheduler, undefined, 180_000, 120_000);
+
+    watchdog.arm();
+    const target = makeTarget();
+    watchdog.beginAttempt(target);
+    watchdog.beginBackgroundWork();
+
+    clock.now = 600_000;
+    scheduler.fire();
+    clock.now = 1_200_000;
+    scheduler.fire();
+    expect(target.abort).not.toHaveBeenCalled();
+    expect(watchdog.snapshot().cumulativeModelIdleMs).toBe(0);
+
+    // the last background job finished and its notification turn ended: the
+    // budget applies again, from a fresh episode
+    watchdog.endBackgroundWork();
+    clock.now = 1_200_000 + 60_001;
+    scheduler.fire();
+    clock.now = 1_200_000 + 120_001;
+    scheduler.fire();
+    expect(target.abort).toHaveBeenCalledTimes(1);
+    expect(target.reason).toBeInstanceOf(ModelStreamStalledError);
+  });
+
+  it("restarts the idle clock when the background work ends, so the full model-idle threshold applies again", () => {
+    const clock: FakeClock = { now: 0 };
+    const scheduler = new FakeScheduler();
+    const { watchdog } = makeWatchdog(60_000, clock, scheduler, undefined, 180_000, 120_000);
+
+    watchdog.arm();
+    const target = makeTarget();
+    watchdog.beginAttempt(target);
+    watchdog.beginBackgroundWork();
+
+    // the jobs run for an hour
+    clock.now = 3_600_000;
+    scheduler.fire();
+    watchdog.endBackgroundWork();
+
+    // the pre-end silence must not count against the next idle window
+    clock.now = 3_600_000 + 59_999;
+    scheduler.fire();
+    expect(target.abort).not.toHaveBeenCalled();
+    expect(watchdog.snapshot().cumulativeModelIdleMs).toBe(0);
+  });
+
+  it("resumes stall detection as soon as session.execution.started shows a job notification started the agent", () => {
+    const clock: FakeClock = { now: 0 };
+    const scheduler = new FakeScheduler();
+    // cumulative budget 120s: two idle windows would abort a dead provider
+    const { watchdog } = makeWatchdog(60_000, clock, scheduler, undefined, 180_000, 120_000);
+
+    watchdog.arm();
+    const target = makeTarget();
+    watchdog.beginAttempt(target);
+    watchdog.beginBackgroundWork();
+    clock.now = 600_000;
+    scheduler.fire();
+    expect(target.abort).not.toHaveBeenCalled();
+
+    // a background job completed; OpenCode delivered its notification and
+    // started the agent. The runner's poll has not noticed yet — the event
+    // alone must re-arm detection, because the resumed turn can stall too.
+    watchdog.observe(event(EXECUTION_STARTED));
+    expect(watchdog.snapshot()).toMatchObject({ backgroundWork: false });
+
+    clock.now = 600_000 + 60_001;
+    scheduler.fire();
+    clock.now = 600_000 + 120_001;
+    scheduler.fire();
+    expect(target.abort).toHaveBeenCalledTimes(1);
+    expect(target.reason).toBeInstanceOf(ModelStreamStalledError);
+  });
+
+  it("is inert for background-work signals while disarmed, and disarm and a new attempt clear pending background work", () => {
+    const clock: FakeClock = { now: 0 };
+    const scheduler = new FakeScheduler();
+    const { watchdog } = makeWatchdog(60_000, clock, scheduler, undefined, 180_000);
+
+    // disarmed: nothing to protect, nothing recorded
+    watchdog.beginBackgroundWork();
+    expect(watchdog.snapshot()).toMatchObject({ armed: false, backgroundWork: false });
+    watchdog.endBackgroundWork();
+
+    watchdog.arm();
+    const target = makeTarget();
+    watchdog.beginAttempt(target);
+    watchdog.beginBackgroundWork();
+    expect(watchdog.snapshot().backgroundWork).toBe(true);
+
+    watchdog.disarm();
+    expect(watchdog.snapshot()).toMatchObject({ armed: false, backgroundWork: false });
+
+    // a late endBackgroundWork after disarm must not resurrect anything
+    watchdog.endBackgroundWork();
+    clock.now = 1_000_000;
+    scheduler.fire();
+    expect(target.abort).not.toHaveBeenCalled();
+
+    // a new attempt re-sends the prompt: the agent is about to run, so the
+    // pause starts cleared whatever the previous attempt left behind
+    watchdog.arm();
+    watchdog.beginAttempt(target);
+    watchdog.beginBackgroundWork();
+    watchdog.beginAttempt(target);
+    expect(watchdog.snapshot().backgroundWork).toBe(false);
   });
 
   it("heartbeats (does not abort) after a tool completes and the model then goes idle", () => {
