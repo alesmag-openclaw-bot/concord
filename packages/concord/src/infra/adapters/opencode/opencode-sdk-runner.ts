@@ -567,6 +567,48 @@ export async function awaitSessionQuiescence(request: SessionQuiescenceRequest):
   }
 }
 
+// How long to wait for the session interrupt before killing the server
+// regardless. A healthy server answers within milliseconds; a wedged one must
+// not hold up the run's end.
+export const SERVER_INTERRUPT_TIMEOUT_MS = 5_000;
+
+export interface SessionShutdownRequest {
+  // Asks the server to stop the session's agent; resolves when the session is
+  // recorded as interrupted, or rejects when the server cannot be reached.
+  interrupt: () => Promise<void>;
+  // Kills the server process. Always runs, exactly once, after the interrupt
+  // has settled or timed out.
+  kill: () => void;
+  readonly timeoutMs: number;
+}
+
+// Ends a run's session before its server dies. OpenCode keeps a session that
+// was mid-turn when its server went away marked busy, and resumes it on the
+// next start of a service that can see it — which, for sessions spawned by
+// headless runs sharing the user's session store, is the user's own OpenCode
+// service. The interrupt is what turns "busy" into "interrupted" and cancels
+// the session's background jobs; the kill that follows then has nothing left
+// to abandon. Both the interrupt's failure and its silence are tolerated: a
+// server that cannot be interrupted must still be killed.
+export async function interruptSessionThenKill(request: SessionShutdownRequest): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      request.interrupt(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, request.timeoutMs);
+      }),
+    ]);
+  } catch {
+    // best-effort: the kill below is what must happen
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+  request.kill();
+}
+
 // Reads a text/event-stream body and yields each complete frame's data lines
 // joined with "\n" (per the SSE spec). Comment lines (": heartbeat") produce
 // no frame. Splitting on line boundaries handles chunk boundaries of any size.
@@ -794,8 +836,35 @@ export class OpencodeSdkRunner implements OpencodeRunner {
       throw new UnexpectedStateError("opencode session aborted before start");
     }
 
+    // Every way this run ends — a completed task, an abort, the run's timeout
+    // — goes through stopServer: the session is interrupted first, then its
+    // server is killed. A server that dies with a turn still running leaves the
+    // session "busy" in the shared session store, and the next start of the
+    // user's OpenCode service resumes it there — an unsupervised agent, with no
+    // run, no timeout and no worktree lifecycle, picking up an abandoned task
+    // days later. Observed on 2026-12-04, when a service start after a reboot
+    // revived nine sessions Concord had aborted or timed out since December 1.
+    // Interrupting records the session as interrupted and cancels its
+    // background jobs, so there is nothing left to resume. Once is enough: the
+    // abort listener starts the shutdown and the finally block awaits it.
+    let liveSession: { readonly client: OpencodePromptClient; readonly id: string } | null = null;
+    let stopped: Promise<void> | null = null;
+    const stopServer = (): Promise<void> => {
+      if (stopped === null) {
+        stopped = interruptSessionThenKill({
+          interrupt: async () => {
+            if (liveSession !== null) {
+              await liveSession.client.interrupt(liveSession.id);
+            }
+          },
+          kill: () => server.kill(),
+          timeoutMs: SERVER_INTERRUPT_TIMEOUT_MS,
+        });
+      }
+      return stopped;
+    };
     const onAbort = (): void => {
-      server.kill();
+      void stopServer();
     };
     if (signal !== undefined) {
       signal.addEventListener("abort", onAbort);
@@ -823,6 +892,7 @@ export class OpencodeSdkRunner implements OpencodeRunner {
         maxAttempts: MAX_SESSION_CREATE_ATTEMPTS,
         delayMs: SESSION_CREATE_RETRY_DELAY_MS,
       });
+      liveSession = { client, id: sessionId };
 
       // Now that the session id is known, register the per-run tools on the
       // shared backend. post_update is always available; ask_question is
@@ -918,7 +988,7 @@ export class OpencodeSdkRunner implements OpencodeRunner {
       if (signal !== undefined) {
         signal.removeEventListener("abort", onAbort);
       }
-      server.kill();
+      await stopServer();
       await closeToolsServer(toolsServer);
     }
   }

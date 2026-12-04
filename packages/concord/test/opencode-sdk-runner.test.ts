@@ -5,7 +5,7 @@ import { createServer as createHttpServer } from "http";
 import { createServer } from "net";
 import path from "path";
 
-import { OpencodeSdkRunner, ChildProcessOpencodeSpawner, HealthProbeRecorder, probeHealth, buildSessionCreateBody, withStructuredOutputInstruction, extractStructuredOutput, extractPromptResult, extractJsonFromText, parseSseFrame, isRetryablePromptFailure, retryDelayMs, promptWithStructuredOutputNudges, createSessionWithRetry, isServiceStartingFailure, awaitSessionQuiescence, V2HttpApi, BACKGROUND_WORK_POLL_MS } from "../src/infra/adapters/opencode/opencode-sdk-runner";
+import { OpencodeSdkRunner, ChildProcessOpencodeSpawner, HealthProbeRecorder, probeHealth, buildSessionCreateBody, withStructuredOutputInstruction, extractStructuredOutput, extractPromptResult, extractJsonFromText, parseSseFrame, isRetryablePromptFailure, retryDelayMs, promptWithStructuredOutputNudges, createSessionWithRetry, isServiceStartingFailure, awaitSessionQuiescence, V2HttpApi, BACKGROUND_WORK_POLL_MS, interruptSessionThenKill, SERVER_INTERRUPT_TIMEOUT_MS } from "../src/infra/adapters/opencode/opencode-sdk-runner";
 import { noopLogger } from "../src/domain/ports/out/logger";
 import type {
   OpencodeServerSpawner,
@@ -19,6 +19,7 @@ import type {
   LongLivedFetch,
   SessionQuiescenceProbe,
   SessionQuiescenceRequest,
+  SessionShutdownRequest,
 } from "../src/infra/adapters/opencode/opencode-sdk-runner";
 import type { BinaryResolver } from "../src/infra/adapters/system/binary-resolver";
 import type { OpencodeRunnerOptions } from "../src/domain/ports/out/opencode-runner";
@@ -1379,7 +1380,9 @@ describe("OpencodeSdkRunner model-stall retry", () => {
       expect(client.calls).toHaveLength(2);
       // The stall abort must interrupt the wedged server-side generation so
       // the re-sent prompt is not queued behind a stream that never completes.
-      expect(client.interrupts).toEqual(["session-fake"]);
+      // one interrupt stops the stalled stream; the second is the run's own
+      // end, which interrupts the (now idle) session before the server is killed
+      expect(client.interrupts).toEqual(["session-fake", "session-fake"]);
 
       await expect(promise).resolves.toBeUndefined();
       expect(handle.killed).toBe(true);
@@ -2124,6 +2127,138 @@ describe("OpencodeSdkRunner stall watchdog vs background work", () => {
       await vi.advanceTimersByTimeAsync(2_001);
       await expectation;
       expect(client.calls[0]!.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ending a run: the session is interrupted before its server is killed
+// ---------------------------------------------------------------------------
+
+describe("OpencodeSdkRunner ends a run by interrupting its session before killing its server", () => {
+  // A shared trail of the two shutdown calls, written by the fake server handle
+  // and the fake client, so a test can assert their order.
+  function build(port: number): { runner: OpencodeSdkRunner; trail: string[]; handle: RecordingHandle; client: FakePromptClient } {
+    const trail: string[] = [];
+    const handle = new RecordingHandle(port);
+    const kill = handle.kill.bind(handle);
+    handle.kill = () => {
+      trail.push("kill");
+      kill();
+    };
+    const client = new FakePromptClient(undefined);
+    client.interrupt = async (sessionId: string) => {
+      trail.push(`interrupt:${sessionId}`);
+    };
+    const runner = new OpencodeSdkRunner(new FakeSpawner(handle), new FakeClientFactory(client), () => port);
+    return { runner, trail, handle, client };
+  }
+
+  const shutdownOptions: OpencodeRunnerOptions = { agentId: "build", modelId: "provider/model", runId: "run-1", consumerId: "c-1", maxInputRounds: 0 };
+
+  it("interrupts the session, then kills the server, when the run completes", async () => {
+    const { runner, trail } = build(44110);
+    await runner.run("/wt", "x", shutdownOptions);
+    expect(trail).toEqual(["interrupt:session-fake", "kill"]);
+  });
+
+  it("interrupts the session, then kills the server, when the run is aborted mid-turn", async () => {
+    // A server that dies with the turn still running leaves the session busy
+    // in the shared session store, and the user's OpenCode service resumes it
+    // on its next start: an unsupervised agent with no run and no timeout.
+    const { runner, trail, client } = build(44111);
+    client.prompt = (_sessionId, _prompt, _options, _schema, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    const controller = new AbortController();
+    const outcome = runner.run("/wt", "x", shutdownOptions, controller.signal);
+    const expectation = expect(outcome).rejects.toThrow(/run aborted/);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort(new Error("run aborted"));
+    await expectation;
+    expect(trail).toEqual(["interrupt:session-fake", "kill"]);
+  });
+
+  it("interrupts the session exactly once when the abort and the run's end race", async () => {
+    const { runner, trail, client } = build(44114);
+    client.prompt = (_sessionId, _prompt, _options, _schema, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    const controller = new AbortController();
+    const outcome = runner.run("/wt", "x", shutdownOptions, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort(new Error("run aborted"));
+    await expect(outcome).rejects.toThrow(/run aborted/);
+    expect(trail).toEqual(["interrupt:session-fake", "kill"]);
+  });
+
+  it("still completes the run and kills the server when the interrupt throws", async () => {
+    const { runner, trail, handle, client } = build(44112);
+    client.interrupt = async () => {
+      throw new Error("server already gone");
+    };
+    await expect(runner.run("/wt", "x", shutdownOptions)).resolves.toBeUndefined();
+    expect(trail).toEqual(["kill"]);
+    expect(handle.killed).toBe(true);
+  });
+
+  it("kills the server after a bounded wait when the interrupt never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      const { runner, trail, handle, client } = build(44113);
+      client.interrupt = () => new Promise<void>(() => {});
+      const outcome = runner.run("/wt", "x", shutdownOptions);
+      await vi.advanceTimersByTimeAsync(SERVER_INTERRUPT_TIMEOUT_MS - 1);
+      expect(handle.killed).toBe(false);
+      await vi.advanceTimersByTimeAsync(2);
+      await expect(outcome).resolves.toBeUndefined();
+      expect(trail).toEqual(["kill"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("interruptSessionThenKill", () => {
+  function request(trail: string[], interrupt: SessionShutdownRequest["interrupt"], timeoutMs = 1_000): SessionShutdownRequest {
+    return { interrupt, timeoutMs, kill: () => trail.push("kill") };
+  }
+
+  it("kills only once the interrupt has settled", async () => {
+    const trail: string[] = [];
+    await interruptSessionThenKill(request(trail, () => new Promise<void>((resolve) => resolve())));
+    expect(trail).toEqual(["kill"]);
+  });
+
+  it("keeps the order when the interrupt resolves asynchronously", async () => {
+    const trail: string[] = [];
+    await interruptSessionThenKill(
+      request(trail, () => new Promise<void>((resolve) => setTimeout(() => { trail.push("interrupted"); resolve(); }, 10)), 1_000),
+    );
+    expect(trail).toEqual(["interrupted", "kill"]);
+  });
+
+  it("kills when the interrupt rejects", async () => {
+    const trail: string[] = [];
+    await interruptSessionThenKill(request(trail, async () => { throw new Error("refused"); }));
+    expect(trail).toEqual(["kill"]);
+  });
+
+  it("abandons a silent interrupt after the timeout, then kills", async () => {
+    vi.useFakeTimers();
+    try {
+      const trail: string[] = [];
+      const done = interruptSessionThenKill(request(trail, () => new Promise<void>(() => {}), 5_000));
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(trail).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await done;
+      expect(trail).toEqual(["kill"]);
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
