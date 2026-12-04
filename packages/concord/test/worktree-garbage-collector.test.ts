@@ -124,4 +124,64 @@ describe("WorktreeGarbageCollector", () => {
     expect(summary.repos).toBe(0);
     expect(summary.inspected).toBe(0);
   });
+
+  it("collects an unregistered orphan worktree directory under the root (nested, .git file marker)", async () => {
+    // A copy of a real worktree: the directory and its .git file are intact
+    // and functional, but git's registry never lists the copy — exactly the
+    // unregistered shape a half-failed removal leaves behind.
+    const original = await worktree("fix/orphan-source");
+    const orphanDir = path.join(worktreesDir, "fix", "orphan-copy");
+    fs.cpSync(original, orphanDir, { recursive: true });
+    backdate(orphanDir, 5 * DAY_MS);
+    expect(git(primaryDir, "worktree", "list", "--porcelain")).not.toContain(orphanDir);
+
+    const collector = new WorktreeGarbageCollector(manager, noopLogger, 3 * DAY_MS);
+    const summary = await collector.collect([entry]);
+
+    expect(fs.existsSync(orphanDir)).toBe(false);
+    expect(summary.removed).toBe(1);
+    // The registered original is fresh and survives.
+    expect(fs.existsSync(original)).toBe(true);
+  });
+
+  it("leaves an unregistered directory without a .git file untouched", async () => {
+    const plainDir = path.join(worktreesDir, "fix", "plain-stale-directory");
+    fs.mkdirSync(plainDir, { recursive: true });
+    fs.writeFileSync(path.join(plainDir, "leftovers.txt"), "not a git worktree\n");
+    backdate(plainDir, 30 * DAY_MS);
+
+    const collector = new WorktreeGarbageCollector(manager, noopLogger, 3 * DAY_MS);
+    const summary = await collector.collect([entry]);
+
+    expect(fs.existsSync(plainDir)).toBe(true);
+    expect(summary.removed).toBe(0);
+    expect(summary.inspected).toBe(0);
+  });
+
+  it("keeps a young unregistered orphan directory and never descends into registered worktrees", async () => {
+    const registered = await worktree("feat/young-branch");
+    // A fake worktree marker INSIDE the registered worktree: the scan must
+    // not descend into registered worktrees, so this must never become a
+    // candidate.
+    const nestedDecoy = path.join(registered, "nested", "decoy");
+    fs.mkdirSync(nestedDecoy, { recursive: true });
+    fs.writeFileSync(path.join(nestedDecoy, ".git"), "gitdir: /nowhere\n");
+    // A young unregistered worktree-shaped directory next to it.
+    const youngOrphan = path.join(worktreesDir, "feat", "young-orphan");
+    fs.mkdirSync(youngOrphan, { recursive: true });
+    fs.writeFileSync(path.join(youngOrphan, ".git"), "gitdir: /nowhere\n");
+    backdate(youngOrphan, 1 * DAY_MS);
+
+    const collector = new WorktreeGarbageCollector(manager, noopLogger, 3 * DAY_MS);
+    const summary = await collector.collect([entry]);
+
+    expect(fs.existsSync(youngOrphan)).toBe(true);
+    expect(fs.existsSync(nestedDecoy)).toBe(true);
+    expect(summary.removed).toBe(0);
+    // Exactly the two legit candidates were inspected — the registered
+    // worktree and the young orphan. The decoy inside the registered
+    // worktree never became a candidate: the scan does not descend into
+    // registered worktrees.
+    expect(summary.inspected).toBe(2);
+  });
 });

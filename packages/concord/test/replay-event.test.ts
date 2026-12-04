@@ -106,6 +106,7 @@ describe("ReplayEventInteractor", () => {
     const idGenerator = new SequentialIdGenerator();
     const clock = new FixedClock(NOW);
     const observer = new NoOpEventLifecycleObserver();
+    const dispatcher = buildDispatcher({ runRepository, idGenerator, observer, clock });
     const sink = new SignalEventInteractor(
       eventStore,
       runRepository,
@@ -116,7 +117,7 @@ describe("ReplayEventInteractor", () => {
       clock,
       observer,
       pauseStateRepository,
-      buildDispatcher({ runRepository, idGenerator, observer, clock }),
+      dispatcher,
     );
 
     const handler = new RecordingHandler(successfulOutcome());
@@ -127,6 +128,10 @@ describe("ReplayEventInteractor", () => {
 
     expect(replayed.producerId).toBe(REPLAY_PRODUCER_ID);
     expect(replayed.muted).toBe(false);
+    // A replay returns once the replayed event and its run are recorded; the
+    // handler executes on the dispatcher's detached track, so wait for it
+    // before asserting that the dispatch reached the consumer.
+    await dispatcher.awaitDetached();
     expect(handler.calls).toHaveLength(1);
     expect(handler.calls[0].event.id).toBe(replayed.id);
   });

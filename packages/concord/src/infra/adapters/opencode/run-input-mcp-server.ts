@@ -1,7 +1,8 @@
 import type { RequestRunInput } from "../../../domain/ports/in/request-run-input";
-import type { FormDefinition, FieldDefinition, AnswerMap } from "../../../domain/entities/run-form";
+import type { FormDefinition, FieldDefinition, AnswerMap, FormImage } from "../../../domain/entities/run-form";
 import { InputRoundsExceededError, InvalidFormAnswersError } from "../../../domain/exceptions/errors";
 import type { PortAllocator } from "./opencode-sdk-runner";
+import { readFormImages, type FormImageSpec } from "./run-form-image-reader";
 
 const HOST = "127.0.0.1";
 const TOOL_NAME = "ask_question";
@@ -17,6 +18,7 @@ const ASK_QUESTION_DESCRIPTION =
   "Guidelines:\n" +
   "- Provide `context`: a Markdown preamble presenting your analysis/findings so the user can answer in context. This is shown to the user BEFORE the prompt and fields. Keep it factual and concise.\n" +
   "- For every `select` field, set `defaultValue` to the option you recommend. The recommended option is the one the user most likely should pick; mark it by appending \" (Recommended)\" to its label AND set `defaultValue` to that exact option string. The UI pre-selects `defaultValue`, so this is what makes the recommendation the true default.\n" +
+  "- Attach `images` when the question is about something visual: save screenshots as image files (PNG/JPEG/GIF/WebP, e.g. rendered with a headless browser) and pass their paths — relative paths resolve against your working directory. Give each a short `label` (e.g. \"Option A — two-pane layout\") and pair them with a select field so the user chooses by looking at the actual rendering.\n" +
   "- A free-text \"Extra notes\" field is appended to the form automatically for every question; do NOT add your own catch-all notes field. You may still add focused text/textarea fields for specific inputs.\n" +
   "- Omit `allowOther` only when the choice set is truly closed; it defaults to false when omitted.";
 
@@ -54,6 +56,12 @@ export interface RunInputMcpServerOptions {
   readonly consumerId: string;
   readonly portAllocator: PortAllocator;
   readonly backendFactory: RunMcpBackendFactory;
+  /**
+   * The directory the OpenCode server runs in (the run's checkout or
+   * worktree). Relative image paths in ask_question calls resolve against
+   * it, so the agent can pass the path it saved a screenshot to.
+   */
+  readonly workingDirectory: string;
 }
 
 export interface StartedRunInputMcpServer {
@@ -69,6 +77,19 @@ export const ASK_QUESTION_SCHEMA = {
       type: "string",
       description:
         "Optional Markdown shown to the user BEFORE the prompt and fields. Use it to present your initial analysis/findings so the user can answer in context.",
+    },
+    images: {
+      type: "array",
+      description:
+        "Optional images (e.g. screenshots) shown to the user between the context and the question. Save the image files first, then pass their paths here; relative paths resolve against your working directory.",
+      items: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Path to the image file (PNG, JPEG, GIF, or WebP)." },
+          label: { type: "string", description: "Short caption shown under the image, e.g. \"Option A — two-pane layout\"." },
+        },
+        required: ["path"],
+      },
     },
     fields: {
       type: "array",
@@ -97,6 +118,7 @@ export class RunInputMcpServer {
     private readonly consumerId: string,
     private readonly portAllocator: PortAllocator,
     private readonly backendFactory: RunMcpBackendFactory,
+    private readonly workingDirectory: string = process.cwd(),
   ) {}
 
   public static boundTo(
@@ -109,16 +131,29 @@ export class RunInputMcpServer {
       options.consumerId,
       options.portAllocator,
       options.backendFactory,
+      options.workingDirectory,
     );
   }
 
   public async handleToolCall(args: unknown): Promise<AskQuestionToolResult> {
-    let definition: FormDefinition;
+    let parsed: ParsedToolArgs;
     try {
-      definition = parseToolArgs(args);
+      parsed = parseToolArgs(args);
     } catch (cause) {
       return errorResult(describe(cause));
     }
+    let images: readonly FormImage[];
+    try {
+      images = await readFormImages(parsed.imageSpecs, this.workingDirectory);
+    } catch (cause) {
+      return errorResult(describe(cause));
+    }
+    const definition: FormDefinition = {
+      prompt: parsed.prompt,
+      fields: parsed.fields,
+      ...(parsed.context !== undefined ? { context: parsed.context } : {}),
+      ...(images.length > 0 ? { images } : {}),
+    };
     try {
       const answers = await this.requestRunInput.request(this.runId, definition);
       return okResult(answers);
@@ -174,11 +209,11 @@ function describe(cause: unknown): string {
   return String(cause);
 }
 
-function parseToolArgs(args: unknown): FormDefinition {
+function parseToolArgs(args: unknown): ParsedToolArgs {
   if (args === null || typeof args !== "object" || Array.isArray(args)) {
     throw new InvalidFormAnswersError("ask_question arguments must be a JSON object");
   }
-  const obj = args as { prompt?: unknown; fields?: unknown; context?: unknown };
+  const obj = args as { prompt?: unknown; fields?: unknown; context?: unknown; images?: unknown };
   if (typeof obj.prompt !== "string" || obj.prompt.length === 0) {
     throw new InvalidFormAnswersError("ask_question requires a non-empty 'prompt' string");
   }
@@ -189,11 +224,45 @@ function parseToolArgs(args: unknown): FormDefinition {
     throw new InvalidFormAnswersError("ask_question requires a non-empty 'fields' array");
   }
   const fields: FieldDefinition[] = obj.fields.map((raw, index) => parseField(raw, index));
+  const imageSpecs = parseImageSpecs(obj.images);
   return {
     prompt: obj.prompt,
     fields,
     ...(typeof obj.context === "string" && obj.context.length > 0 ? { context: obj.context } : {}),
+    imageSpecs,
   };
+}
+
+// The parsed shape of an ask_question call: everything the form needs, with
+// images still in their agent-facing path-spec form (inlined to data URLs by
+// the server before the definition reaches the domain).
+interface ParsedToolArgs {
+  readonly prompt: string;
+  readonly fields: readonly FieldDefinition[];
+  readonly context?: string;
+  readonly imageSpecs: readonly FormImageSpec[];
+}
+
+function parseImageSpecs(raw: unknown): FormImageSpec[] {
+  if (raw === undefined) {
+    return [];
+  }
+  if (!Array.isArray(raw)) {
+    throw new InvalidFormAnswersError("ask_question 'images' must be an array when provided");
+  }
+  return raw.map((entry, index) => {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new InvalidFormAnswersError(`Image at index ${index} must be a JSON object`);
+    }
+    const spec = entry as { path?: unknown; label?: unknown };
+    if (typeof spec.path !== "string" || spec.path.length === 0) {
+      throw new InvalidFormAnswersError(`Image at index ${index} requires a non-empty 'path' string`);
+    }
+    if (spec.label !== undefined && typeof spec.label !== "string") {
+      throw new InvalidFormAnswersError(`Image at index ${index} 'label' must be a string when provided`);
+    }
+    return { path: spec.path, label: spec.label ?? "" };
+  });
 }
 
 function parseField(raw: unknown, index: number): FieldDefinition {

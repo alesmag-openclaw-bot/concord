@@ -204,16 +204,39 @@ export class GitWorktreeManager implements WorktreeManager {
     if (await this.pathExists(worktreePath)) {
       return worktreePath;
     }
-    // When the branch was already pushed, continue from that remote work; otherwise start a
-    // fresh branch off the base.
-    const branchOnRemote = await this.remoteBranchExists(local, newBranch, opts);
-    const startBranch = branchOnRemote ? newBranch : baseBranch;
-    await this.fetch(local, startBranch, opts);
-    // `-B` creates the branch when absent or force-resets it to the start point when it already
-    // exists. This makes the operation idempotent across restarts: a stale local branch left
-    // behind by a previous failed run (which never pushed it) is reset to the intended start
+    // When the branch was already pushed, continue from that remote work.
+    if (await this.remoteBranchExists(local, newBranch, opts)) {
+      await this.fetch(local, newBranch, opts);
+      await this.runner.run(local, ["worktree", "add", "-B", newBranch, worktreePath, `origin/${newBranch}`], opts);
+      return worktreePath;
+    }
+    await this.fetch(local, baseBranch, opts);
+    // Not on the remote, but a local branch of this name carries commits the
+    // base does not have: an earlier attempt on this branch (one dedicated to
+    // a spec is reused by every request for it) that was cut off before it
+    // could push and has since lost its worktree. Resume it where it stopped.
+    // Resetting it to the base — right for a branch that holds nothing of its
+    // own — would silently discard that work.
+    if (await this.localBranchCarriesWork(local, newBranch, baseBranch, opts)) {
+      // git forbids the same branch in two worktrees; reuse the one that
+      // already has it checked out, when its directory still exists.
+      const holding = await this.findWorktreeForBranch(local, newBranch, opts);
+      if (holding !== null) {
+        if (await this.pathExists(holding)) {
+          return holding;
+        }
+        await this.runner.run(local, ["worktree", "prune"], opts);
+      }
+      await this.runner.run(local, ["worktree", "add", worktreePath, newBranch], opts);
+      return worktreePath;
+    }
+    // Nothing to resume: start fresh off the base. `-B` creates the branch
+    // when absent or force-resets it to the start point when it already
+    // exists. This makes the operation idempotent across restarts: a stale
+    // local branch left behind by a previous failed run (which never pushed
+    // it, nor committed anything of its own) is reset to the intended start
     // point instead of failing with "a branch named ... already exists".
-    await this.runner.run(local, ["worktree", "add", "-B", newBranch, worktreePath, `origin/${startBranch}`], opts);
+    await this.runner.run(local, ["worktree", "add", "-B", newBranch, worktreePath, `origin/${baseBranch}`], opts);
     return worktreePath;
   }
 
@@ -273,8 +296,12 @@ export class GitWorktreeManager implements WorktreeManager {
    * 3. If the worktree is dirty (modified or untracked files — typical for a
    *    run that was aborted mid-work), `git stash push -u` with a descriptive
    *    message on the repo's SHARED stash first, so the work stays recoverable
-   *    after the checkout is gone. If stashing fails, SKIP the removal rather
-   *    than destroy uncommitted work.
+   *    after the checkout is gone. If the stash fails because the checkout
+   *    holds unresolved merge conflicts (the one state `git stash` cannot
+   *    capture by design), stage everything and commit onto the worktree's
+   *    own checked-out branch instead — the conflicted files, markers and
+   *    all, stay recoverable on that local branch. If both preservation
+   *    paths fail, SKIP the removal rather than destroy uncommitted work.
    * 4. `git worktree remove` (falling back to `--force`, then to a direct
    *    filesystem teardown, matching {@link remove}).
    *
@@ -303,6 +330,7 @@ export class GitWorktreeManager implements WorktreeManager {
         return { status: "skipped", reason: `could not inspect worktree status: ${describeCause(cause)}` };
       }
       let stashed = false;
+      let rescued = false;
       if (porcelain.trim().length > 0) {
         try {
           await this.runner.run(
@@ -310,13 +338,18 @@ export class GitWorktreeManager implements WorktreeManager {
             ["stash", "push", "-u", "-m", `${GitWorktreeManager.STASH_PREFIX}: ${note}`],
             opts,
           );
-        } catch (cause) {
-          return {
-            status: "skipped",
-            reason: `worktree is dirty and stashing failed; kept to avoid losing uncommitted work: ${describeCause(cause)}`,
-          };
+          stashed = true;
+        } catch (stashCause) {
+          const conflictRescued = await this.rescueConflictedState(worktreePath, note, opts, porcelain);
+          if (conflictRescued) {
+            rescued = true;
+          } else {
+            return {
+              status: "skipped",
+              reason: `worktree is dirty and preserving it failed (stash: ${describeCause(stashCause)}); kept to avoid losing uncommitted work`,
+            };
+          }
         }
-        stashed = true;
       }
       // Run the removal from the primary when we know it: git accepts
       // `worktree remove <path>` from any worktree of the repo, but driving
@@ -334,9 +367,42 @@ export class GitWorktreeManager implements WorktreeManager {
           await fsRemove(worktreePath);
         }
       }
-      return { status: "removed", stashed };
+      return { status: "removed", stashed, rescued };
     } catch (cause) {
       return { status: "skipped", reason: describeCause(cause) };
+    }
+  }
+
+  /**
+   * Preservation fallback for worktrees whose checkout holds unresolved
+   * merge conflicts: `git stash push` refuses unmerged paths by design, so
+   * the only lossless preservation is staging everything (conflict markers
+   * included) and committing onto the worktree's own checked-out branch.
+   * Returns true when the rescue commit landed, false when the worktree is
+   * not conflicted or the commit failed (the caller keeps the worktree).
+   */
+  private async rescueConflictedState(
+    worktreePath: string,
+    note: string,
+    options: WorktreeOperationOptions,
+    porcelain: string,
+  ): Promise<boolean> {
+    const hasUnmergedPaths = porcelain
+      .split("\n")
+      .some((line) => line.length >= 2 && line.slice(0, 2).includes("U"));
+    if (!hasUnmergedPaths) {
+      return false;
+    }
+    try {
+      await this.runner.run(worktreePath, ["add", "-A"], options);
+      await this.runner.run(
+        worktreePath,
+        ["commit", "-m", `${GitWorktreeManager.STASH_PREFIX}: rescue commit of conflicted worktree (${note})`],
+        options,
+      );
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -391,6 +457,32 @@ export class GitWorktreeManager implements WorktreeManager {
       options.signal,
       this.retryDeps,
     );
+  }
+
+  /**
+   * Whether the local {@link branch} has commits that {@link baseBranch} does
+   * not. `--cherry-pick` leaves out commits whose patch is already on the base
+   * — an earlier attempt whose pull request was squash-merged, or whose branch
+   * was merged and then deleted on the remote — so only work the base genuinely
+   * lacks counts as something to resume. A branch that does not exist locally,
+   * or whose base cannot be resolved, carries nothing.
+   */
+  private async localBranchCarriesWork(
+    cwd: string,
+    branch: string,
+    baseBranch: string,
+    options: WorktreeOperationOptions,
+  ): Promise<boolean> {
+    try {
+      const count = await this.runner.capture(
+        cwd,
+        ["rev-list", "--count", "--cherry-pick", "--right-only", `origin/${baseBranch}...${branch}`],
+        options,
+      );
+      return Number(count.trim()) > 0;
+    } catch {
+      return false;
+    }
   }
 
   private async remoteBranchExists(cwd: string, branch: string, options: WorktreeOperationOptions): Promise<boolean> {

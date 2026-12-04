@@ -35,6 +35,17 @@ export type AnswerValue = string | string[];
 
 export type AnswerMap = Record<string, AnswerValue>;
 
+/**
+ * An image embedded in a run-input form, rendered between the context and
+ * the prompt. The dataUrl is produced by the infrastructure layer from a
+ * file the agent attached to its ask_question call; the domain only carries
+ * the pair.
+ */
+export interface FormImage {
+  readonly label: string;
+  readonly dataUrl: string;
+}
+
 export interface FormDefinition {
   readonly prompt: string;
   readonly fields: readonly FieldDefinition[];
@@ -45,6 +56,13 @@ export interface FormDefinition {
    * through to the form unchanged.
    */
   readonly context?: string;
+  /**
+   * Images attached to the question (screenshots, rendered mocks), inlined
+   * as data URLs by the MCP server before the definition reaches the domain.
+   * Optional so callers predating images keep compiling; an absent list and
+   * an empty list are the same thing.
+   */
+  readonly images?: readonly FormImage[];
 }
 
 export class RunForm {
@@ -64,6 +82,7 @@ export class RunForm {
     public readonly createdAt: Date,
     answeredAt: Date | null = null,
     public readonly context: string = "",
+    public readonly images: readonly FormImage[] = [],
   ) {
     this.status = status;
     this.answers = answers;

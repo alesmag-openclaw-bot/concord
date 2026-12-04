@@ -719,6 +719,7 @@ describe("useConcordStore — run forms", () => {
           prompt: "Which?",
           context: "",
           fields: [{ key: "note", label: "Note", inputType: "text", defaultValue: "" }],
+          images: [],
           answers: null,
           createdAt: "2026-07-06T08:00:00.000Z",
           answeredAt: null,

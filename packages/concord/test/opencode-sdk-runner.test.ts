@@ -1,10 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
 import { mkdtempSync, writeFileSync, chmodSync } from "fs";
 import { tmpdir } from "os";
+import { createServer as createHttpServer } from "http";
 import { createServer } from "net";
 import path from "path";
 
-import { OpencodeSdkRunner, ChildProcessOpencodeSpawner, HealthProbeRecorder, probeHealth, buildSessionCreateBody, withStructuredOutputInstruction, extractStructuredOutput, extractPromptResult, extractJsonFromText, parseSseFrame, isRetryablePromptFailure, retryDelayMs, promptWithStructuredOutputNudges, createSessionWithRetry, isServiceStartingFailure } from "../src/infra/adapters/opencode/opencode-sdk-runner";
+import { OpencodeSdkRunner, ChildProcessOpencodeSpawner, HealthProbeRecorder, probeHealth, buildSessionCreateBody, withStructuredOutputInstruction, extractStructuredOutput, extractPromptResult, extractJsonFromText, parseSseFrame, isRetryablePromptFailure, retryDelayMs, promptWithStructuredOutputNudges, createSessionWithRetry, isServiceStartingFailure, awaitSessionQuiescence, V2HttpApi, BACKGROUND_WORK_POLL_MS, interruptSessionThenKill, SERVER_INTERRUPT_TIMEOUT_MS } from "../src/infra/adapters/opencode/opencode-sdk-runner";
 import { noopLogger } from "../src/domain/ports/out/logger";
 import type {
   OpencodeServerSpawner,
@@ -14,6 +15,11 @@ import type {
   OpencodeEvent,
   OpencodeEventSubscription,
   OpencodeServerAuth,
+  BackgroundWorkObserver,
+  LongLivedFetch,
+  SessionQuiescenceProbe,
+  SessionQuiescenceRequest,
+  SessionShutdownRequest,
 } from "../src/infra/adapters/opencode/opencode-sdk-runner";
 import type { BinaryResolver } from "../src/infra/adapters/system/binary-resolver";
 import type { OpencodeRunnerOptions } from "../src/domain/ports/out/opencode-runner";
@@ -22,6 +28,7 @@ import type { RunMcpBackend, RunMcpBackendFactory } from "../src/infra/adapters/
 import type { RequestRunInput } from "../src/domain/ports/in/request-run-input";
 import type { RecordRunUpdate } from "../src/domain/ports/in/record-run-update";
 import type { RunUpdate } from "../src/domain/entities/run-update";
+import type { AnswerMap, FormDefinition } from "../src/domain/entities/run-form";
 
 class RecordingHandle implements OpencodeServerHandle {
   public killed = false;
@@ -1373,7 +1380,9 @@ describe("OpencodeSdkRunner model-stall retry", () => {
       expect(client.calls).toHaveLength(2);
       // The stall abort must interrupt the wedged server-side generation so
       // the re-sent prompt is not queued behind a stream that never completes.
-      expect(client.interrupts).toEqual(["session-fake"]);
+      // one interrupt stops the stalled stream; the second is the run's own
+      // end, which interrupts the (now idle) session before the server is killed
+      expect(client.interrupts).toEqual(["session-fake", "session-fake"]);
 
       await expect(promise).resolves.toBeUndefined();
       expect(handle.killed).toBe(true);
@@ -1402,6 +1411,854 @@ describe("OpencodeSdkRunner model-stall retry", () => {
       await expectation;
       expect(client.calls).toHaveLength(1);
       expect(handle.killed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// An event subscription the test feeds by hand, standing in for the opencode
+// SSE stream: every pushed frame reaches the runner's activity consumer (and
+// through it the stall watchdog) on the next microtask checkpoint.
+class PushableEventSubscription implements OpencodeEventSubscription {
+  private readonly queue: OpencodeEvent[] = [];
+  private closed = false;
+  private notify: (() => void) | null = null;
+
+  public push(event: OpencodeEvent): void {
+    this.queue.push(event);
+    this.notify?.();
+  }
+
+  public get events(): AsyncGenerator<OpencodeEvent> {
+    return this.stream();
+  }
+
+  public close(): void {
+    this.closed = true;
+    this.notify?.();
+  }
+
+  private async *stream(): AsyncGenerator<OpencodeEvent> {
+    while (!this.closed) {
+      const next = this.queue.shift();
+      if (next !== undefined) {
+        yield next;
+        continue;
+      }
+      await new Promise<void>((resolve) => {
+        this.notify = resolve;
+      });
+      this.notify = null;
+    }
+  }
+}
+
+// A prompt client whose in-flight prompt hangs until the test completes it, or
+// rejects with the attempt signal's reason when the watchdog aborts it — the
+// observable behaviour of a real session blocked on a pending ask_question call.
+class ParkedPromptClient implements OpencodePromptClient {
+  public readonly calls: AbortSignal[] = [];
+  public readonly interrupts: string[] = [];
+  private complete: ((value: unknown) => void) | null = null;
+  public constructor(private readonly subscription: OpencodeEventSubscription) {}
+  public async createSession(_directory: string, _options: OpencodeRunnerOptions): Promise<string> {
+    return "session-fake";
+  }
+  public async interrupt(sessionId: string): Promise<void> {
+    this.interrupts.push(sessionId);
+  }
+  public prompt(
+    _sessionId: string,
+    _prompt: string,
+    _options: OpencodeRunnerOptions,
+    _schema?: object,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    this.calls.push(signal as AbortSignal);
+    return new Promise<unknown>((resolve, reject) => {
+      this.complete = resolve;
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }
+  public completePrompt(value: unknown): void {
+    this.complete?.(value);
+  }
+  public async subscribeEvents(_directory: string): Promise<OpencodeEventSubscription> {
+    return this.subscription;
+  }
+}
+
+// The run-input port as the dispatcher wires it in production: ask_question
+// parks on the human until the form is answered.
+class ParkingRequestRunInput implements RequestRunInput {
+  public readonly requests: Array<{ runId: string; definition: FormDefinition }> = [];
+  private answerWith: ((answers: AnswerMap) => void) | null = null;
+  public request(runId: string, definition: FormDefinition): Promise<AnswerMap> {
+    this.requests.push({ runId, definition });
+    return new Promise<AnswerMap>((resolve) => {
+      this.answerWith = resolve;
+    });
+  }
+  public answer(answers: AnswerMap): void {
+    this.answerWith?.(answers);
+  }
+}
+
+function sessionEvent(type: string): OpencodeEvent {
+  return { type, properties: { sessionID: "session-fake" } };
+}
+
+describe("OpencodeSdkRunner stall watchdog vs ask_question", () => {
+  function askQuestionArgs(): unknown {
+    return {
+      prompt: "Which lever for the wait?",
+      fields: [{ key: "lever", label: "Lever", inputType: "text", defaultValue: "A" }],
+    };
+  }
+
+  function buildRunner(port: number, wiring: { requestRunInput: RequestRunInput; recordRunUpdate: RecordRunUpdate; mcpBackendFactory: RunMcpBackendFactory }): { runner: OpencodeSdkRunner; handle: RecordingHandle; subscription: PushableEventSubscription; client: ParkedPromptClient } {
+    const handle = new RecordingHandle(port);
+    const subscription = new PushableEventSubscription();
+    const client = new ParkedPromptClient(subscription);
+    const factory = new FakeClientFactory(client as unknown as FakePromptClient);
+    // threshold 1s, tool stall 5s, cumulative idle budget 60s
+    const runner = new OpencodeSdkRunner(new FakeSpawner(handle), factory as unknown as OpencodeClientFactory, () => port, wiring, noopLogger, undefined, 1_000, 5_000, 60_000);
+    return { runner, handle, subscription, client };
+  }
+
+  const scopeOptions: OpencodeRunnerOptions = { agentId: "scope", modelId: "zai-coding-plan/glm-5.2", runId: "run-1", consumerId: "c-1", maxInputRounds: 1 };
+
+  it("keeps the attempt alive while ask_question waits for a human past the tool-stall window, and completes once answered", async () => {
+    vi.useFakeTimers();
+    try {
+      const requestRunInput = new ParkingRequestRunInput();
+      const backendFactory = new CapturingBackendFactory();
+      const { runner, handle, subscription, client } = buildRunner(44070, {
+        requestRunInput,
+        recordRunUpdate: new StubRecordRunUpdate(),
+        mcpBackendFactory: backendFactory,
+      });
+
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", scopeOptions, controller.signal);
+      let settled: "resolved" | "rejected" | null = null;
+      outcome.then(() => { settled = "resolved"; }, () => { settled = "rejected"; });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.calls).toHaveLength(1);
+
+      // opencode dispatches the ask_question MCP tool and the call parks on the
+      // operator — the production incident: a pending form, then 15 silent
+      // minutes, then "tool stream appeared stalled".
+      subscription.push(sessionEvent("session.tool.called"));
+      const askQuestion = backendFactory.backend.tools.get("ask_question");
+      expect(askQuestion).toBeDefined();
+      const toolCall = askQuestion!.handler(askQuestionArgs());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestRunInput.requests).toHaveLength(1);
+
+      // Four tool-stall windows of total session silence: no abort.
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(settled).toBeNull();
+      expect(client.calls[0]!.aborted).toBe(false);
+
+      // The operator answers; the tool result goes back and the turn completes.
+      requestRunInput.answer({ lever: "A" });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(toolCall).resolves.toMatchObject({ isError: false });
+      subscription.push(sessionEvent("session.tool.success"));
+      client.completePrompt("done");
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(outcome).resolves.toBeUndefined();
+      expect(handle.killed).toBe(true);
+      expect(backendFactory.backend.closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still aborts a genuinely hung tool with ToolStreamStalledError when no input wait is in progress", async () => {
+    vi.useFakeTimers();
+    try {
+      const { runner, handle, subscription, client } = buildRunner(44071, {
+        requestRunInput: new ParkingRequestRunInput(),
+        recordRunUpdate: new StubRecordRunUpdate(),
+        mcpBackendFactory: new CapturingBackendFactory(),
+      });
+
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", scopeOptions, controller.signal);
+      const expectation = expect(outcome).rejects.toThrow(/opencode tool stream appeared stalled/);
+
+      await vi.advanceTimersByTimeAsync(0);
+      // a bash tool is dispatched and then goes silent — nobody is waiting on a human
+      subscription.push(sessionEvent("session.tool.called"));
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5_001);
+      await expectation;
+
+      expect(client.calls[0]!.aborted).toBe(true);
+      expect(handle.killed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes tool-stall detection after the input wait ends, so a tool that hangs post-answer is still caught", async () => {
+    vi.useFakeTimers();
+    try {
+      const requestRunInput = new ParkingRequestRunInput();
+      const backendFactory = new CapturingBackendFactory();
+      const { runner, handle, subscription, client } = buildRunner(44072, {
+        requestRunInput,
+        recordRunUpdate: new StubRecordRunUpdate(),
+        mcpBackendFactory: backendFactory,
+      });
+
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", scopeOptions, controller.signal);
+      const expectation = expect(outcome).rejects.toThrow(/opencode tool stream appeared stalled/);
+
+      await vi.advanceTimersByTimeAsync(0);
+      subscription.push(sessionEvent("session.tool.called"));
+      const askQuestion = backendFactory.backend.tools.get("ask_question");
+      expect(askQuestion).toBeDefined();
+      void askQuestion!.handler(askQuestionArgs());
+      await vi.advanceTimersByTimeAsync(0);
+
+      // parked far past the tool-stall window, then answered
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(client.calls[0]!.aborted).toBe(false);
+      requestRunInput.answer({ lever: "A" });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // the answer never produces a tool.success and nothing else happens: a
+      // genuine hang now, caught one fresh window after the wait ended
+      await vi.advanceTimersByTimeAsync(5_001);
+      await expectation;
+      expect(client.calls[0]!.aborted).toBe(true);
+      expect(handle.killed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Background work: a turn ends only when the session is quiescent
+// ---------------------------------------------------------------------------
+
+class RecordingBackgroundWork implements BackgroundWorkObserver {
+  public readonly events: string[] = [];
+  public backgroundWorkStarted(): void {
+    this.events.push("started");
+  }
+  public backgroundWorkEnded(): void {
+    this.events.push("ended");
+  }
+}
+
+interface ProbeStep {
+  // The agent is running when the pass waits: the wait blocks until endTurn().
+  readonly running: boolean;
+  readonly pending: boolean;
+}
+
+const QUIET: ProbeStep = { running: false, pending: false };
+const PENDING: ProbeStep = { running: false, pending: true };
+
+// A probe scripted pass by pass: each awaitAgentIdle call takes the next step
+// (the last one repeats), backgroundWorkPending answers from the current one.
+class ScriptedQuiescenceProbe implements SessionQuiescenceProbe {
+  public idleWaits = 0;
+  public pendingChecks = 0;
+  private finishTurn: (() => void) | null = null;
+  private readonly steps: readonly ProbeStep[];
+
+  public constructor(...steps: ProbeStep[]) {
+    this.steps = steps;
+  }
+
+  public async awaitAgentIdle(_sessionId: string): Promise<void> {
+    const step = this.steps[Math.min(this.idleWaits, this.steps.length - 1)] as ProbeStep;
+    this.idleWaits = this.idleWaits + 1;
+    if (step.running) {
+      await new Promise<void>((resolve) => {
+        this.finishTurn = resolve;
+      });
+    }
+  }
+
+  public async backgroundWorkPending(_sessionId: string): Promise<boolean> {
+    this.pendingChecks = this.pendingChecks + 1;
+    const step = this.steps[Math.min(this.idleWaits - 1, this.steps.length - 1)] as ProbeStep;
+    return step.pending;
+  }
+
+  public endTurn(): void {
+    const finish = this.finishTurn;
+    this.finishTurn = null;
+    finish?.();
+  }
+}
+
+function quiescenceRequest(
+  probe: SessionQuiescenceProbe,
+  observer: BackgroundWorkObserver = new RecordingBackgroundWork(),
+  signal?: AbortSignal,
+): SessionQuiescenceRequest {
+  return { sessionId: "ses_1", probe, backgroundWork: observer, signal, pollMs: BACKGROUND_WORK_POLL_MS };
+}
+
+describe("awaitSessionQuiescence", () => {
+  it("returns after two quiet passes without polling or reporting a wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const probe = new ScriptedQuiescenceProbe(QUIET, QUIET);
+      const observer = new RecordingBackgroundWork();
+      const done = awaitSessionQuiescence(quiescenceRequest(probe, observer));
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(done).resolves.toBeUndefined();
+      expect(probe.idleWaits).toBe(2);
+      expect(probe.pendingChecks).toBe(2);
+      expect(observer.events).toEqual(["ended"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("polls and reports the wait while background work is pending, then returns once the agent is idle with nothing left", async () => {
+    vi.useFakeTimers();
+    try {
+      const probe = new ScriptedQuiescenceProbe(PENDING, PENDING, PENDING, QUIET, QUIET);
+      const observer = new RecordingBackgroundWork();
+      let settled = false;
+      const done = awaitSessionQuiescence(quiescenceRequest(probe, observer)).then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+      expect(observer.events).toEqual(["ended", "started"]);
+
+      await vi.advanceTimersByTimeAsync(BACKGROUND_WORK_POLL_MS);
+      expect(observer.events).toEqual(["ended", "started", "ended", "started"]);
+
+      await vi.advanceTimersByTimeAsync(BACKGROUND_WORK_POLL_MS);
+      await vi.advanceTimersByTimeAsync(BACKGROUND_WORK_POLL_MS);
+      await done;
+      expect(settled).toBe(true);
+      expect(probe.idleWaits).toBe(5);
+      expect(probe.pendingChecks).toBe(5);
+      // the wait is reported only between an observed idle and the next pass
+      expect(observer.events).toEqual(["ended", "started", "ended", "started", "ended", "started", "ended"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not return on a single quiet pass when the confirm pass finds the agent running a notification turn", async () => {
+    vi.useFakeTimers();
+    try {
+      // The race the confirm pass closes: the first pass sees a quiet session,
+      // yet a job that finished in the meantime has already started the agent.
+      const probe = new ScriptedQuiescenceProbe(QUIET, { running: true, pending: true }, QUIET, { running: true, pending: false });
+      const observer = new RecordingBackgroundWork();
+      let settled = false;
+      const done = awaitSessionQuiescence(quiescenceRequest(probe, observer)).then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      // blocked on the confirm pass's turn: nothing has been reported pending
+      expect(settled).toBe(false);
+      expect(observer.events).toEqual(["ended"]);
+
+      // that turn ends with new work pending: the wait is reported, the poll goes on
+      probe.endTurn();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+      expect(observer.events).toEqual(["ended", "started"]);
+      await vi.advanceTimersByTimeAsync(BACKGROUND_WORK_POLL_MS);
+      expect(observer.events).toEqual(["ended", "started", "ended"]);
+
+      // the next notification turn ends with nothing left: quiescent at last
+      probe.endTurn();
+      await vi.advanceTimersByTimeAsync(0);
+      await done;
+      expect(settled).toBe(true);
+      expect(probe.idleWaits).toBe(4);
+      expect(observer.events).toEqual(["ended", "started", "ended"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops with the run's abort reason when the signal fires during the poll", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const scripted = new ScriptedQuiescenceProbe(PENDING);
+      // like the real client, the probe's requests reject once the run is aborted
+      const probe: SessionQuiescenceProbe = {
+        awaitAgentIdle: async (sessionId: string) => {
+          if (controller.signal.aborted) {
+            throw controller.signal.reason;
+          }
+          await scripted.awaitAgentIdle(sessionId);
+        },
+        backgroundWorkPending: (sessionId: string) => scripted.backgroundWorkPending(sessionId),
+      };
+      const done = awaitSessionQuiescence(quiescenceRequest(probe, new RecordingBackgroundWork(), controller.signal));
+      const expectation = expect(done).rejects.toThrow(/run aborted/);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scripted.idleWaits).toBe(1);
+
+      controller.abort(new Error("run aborted"));
+      await vi.advanceTimersByTimeAsync(0);
+      await expectation;
+      // no further poll was scheduled after the abort
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("propagates a probe failure instead of reading it as quiescence", async () => {
+    const failing: SessionQuiescenceProbe = {
+      awaitAgentIdle: async () => {},
+      backgroundWorkPending: async () => {
+        throw new UnexpectedStateError("opencode GET /api/experimental/job returned no data array: {}");
+      },
+    };
+    await expect(awaitSessionQuiescence(quiescenceRequest(failing))).rejects.toThrow(/no data array/);
+  });
+});
+
+interface ScriptedServer {
+  readonly baseUrl: string;
+  readonly requests: string[];
+  close(): Promise<void>;
+}
+
+// A scripted stand-in for the OpenCode HTTP API: records the sequence of
+// requests the client makes and answers each route the client drives.
+function startScriptedOpencodeServer(script: { readonly pendingJobPolls: number; readonly jobPayload?: unknown }): Promise<ScriptedServer> {
+  const requests: string[] = [];
+  let jobPolls = 0;
+  const assistant = (text: string): unknown => ({ type: "assistant", content: [{ type: "text", text }] });
+  const server = createHttpServer((req, res) => {
+    const url = req.url ?? "";
+    const respond = (status: number, body: unknown): void => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(status === 204 ? undefined : JSON.stringify(body));
+    };
+    // OpenCode 2.x authenticates every route with the per-run Basic auth
+    if (req.headers.authorization !== AUTHORIZATION) {
+      return respond(401, { error: "unauthorized" });
+    }
+    if (req.method === "POST" && url === "/api/session/ses_1/prompt") {
+      requests.push("prompt");
+      return respond(204, undefined);
+    }
+    if (req.method === "POST" && url === "/api/experimental/session/ses_1/wait") {
+      requests.push("wait");
+      return respond(204, undefined);
+    }
+    if (req.method === "GET" && url.startsWith("/api/experimental/job?")) {
+      jobPolls = jobPolls + 1;
+      const running = jobPolls <= script.pendingJobPolls;
+      requests.push(running ? "jobs:running" : "jobs:none");
+      const query = new URL(url, "http://scripted").searchParams;
+      if (query.get("sessionID") !== "ses_1" || query.get("status") !== "running" || query.get("descendants") !== "true") {
+        return respond(400, { error: `unexpected job query: ${url}` });
+      }
+      if (script.jobPayload !== undefined) {
+        return respond(200, script.jobPayload);
+      }
+      return respond(200, { data: running ? [{ id: "sh_1", kind: "shell", status: "running" }] : [] });
+    }
+    if (req.method === "GET" && url === "/api/session/ses_1/inbox") {
+      requests.push("inbox");
+      return respond(200, { data: [] });
+    }
+    if (req.method === "GET" && url === "/api/session/ses_1/message") {
+      requests.push("messages");
+      return respond(200, { data: [assistant('{"ok":true}'), assistant("running the suite in the background")] });
+    }
+    return respond(404, { error: `unexpected request ${req.method} ${url}` });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        throw new Error("no port");
+      }
+      resolve({ baseUrl: `http://127.0.0.1:${address.port}`, requests, close: () => new Promise<void>((done) => server.close(() => done())) });
+    });
+  });
+}
+
+const SERVER_PASSWORD = "secret";
+const AUTHORIZATION = `Basic ${Buffer.from(`opencode:${SERVER_PASSWORD}`).toString("base64")}`;
+
+describe("V2HttpApi prompt quiescence", () => {
+  // The real client over the global fetch against the scripted server. The
+  // production factory differs only in loading undici through a dynamic import
+  // that vitest's module runner cannot execute, and in passing the observer
+  // and poll interval through — which the runner-level tests below cover.
+  // A 5ms poll keeps the real-timer tests fast; production uses BACKGROUND_WORK_POLL_MS.
+  function clientFor(server: ScriptedServer, observer: BackgroundWorkObserver): V2HttpApi {
+    const fetchFn = ((request: { url: string; method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }) =>
+      fetch(request.url, { method: request.method, headers: request.headers, body: request.body, signal: request.signal })) as LongLivedFetch;
+    return new V2HttpApi(server.baseUrl, AUTHORIZATION, fetchFn, observer, 5);
+  }
+
+  it("waits for background work before reading the messages and reports the wait to the observer", async () => {
+    const server = await startScriptedOpencodeServer({ pendingJobPolls: 2 });
+    try {
+      const observer = new RecordingBackgroundWork();
+      const client = clientFor(server, observer);
+      const output = await client.prompt("ses_1", "do it", undefined, undefined);
+      expect(output).toBe('{"ok":true}');
+      expect(server.requests).toEqual([
+        "prompt",
+        "wait", "jobs:running",
+        "wait", "jobs:running",
+        "wait", "jobs:none", "inbox",
+        "wait", "jobs:none", "inbox",
+        "messages",
+      ]);
+      expect(observer.events).toEqual(["ended", "started", "ended", "started", "ended"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("delivers structured output produced in a notification turn without a nudge", async () => {
+    const server = await startScriptedOpencodeServer({ pendingJobPolls: 1 });
+    try {
+      const client = clientFor(server, new RecordingBackgroundWork());
+      const output = await client.prompt("ses_1", "do it", { type: "object" }, undefined);
+      expect(output).toEqual({ ok: true });
+      // exactly one prompt: the JSON arrived in a turn a completion notification
+      // started, so the nudge fallback never fired
+      expect(server.requests.filter((entry) => entry === "prompt")).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("reads the messages after one confirmed quiescent pass when nothing is pending", async () => {
+    const server = await startScriptedOpencodeServer({ pendingJobPolls: 0 });
+    try {
+      const observer = new RecordingBackgroundWork();
+      const client = clientFor(server, observer);
+      await client.prompt("ses_1", "do it", undefined, undefined);
+      expect(server.requests).toEqual(["prompt", "wait", "jobs:none", "inbox", "wait", "jobs:none", "inbox", "messages"]);
+      expect(observer.events).toEqual(["ended"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("fails loudly when the job listing has an unexpected shape, instead of reading it as no work", async () => {
+    const server = await startScriptedOpencodeServer({ pendingJobPolls: 0, jobPayload: { jobs: [] } });
+    try {
+      const client = clientFor(server, new RecordingBackgroundWork());
+      await expect(client.prompt("ses_1", "do it", undefined, undefined)).rejects.toThrow(/no data array/);
+      expect(server.requests).not.toContain("messages");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("the run's abort ends the quiescence wait", async () => {
+    const server = await startScriptedOpencodeServer({ pendingJobPolls: 99 });
+    try {
+      const client = clientFor(server, new RecordingBackgroundWork());
+      const controller = new AbortController();
+      const outcome = client.prompt("ses_1", "do it", undefined, controller.signal);
+      setTimeout(() => controller.abort(new Error("run aborted")), 30);
+      await expect(outcome).rejects.toThrow();
+      expect(server.requests).not.toContain("messages");
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+// A prompt client whose turn ends at once with a background job still running.
+// Like V2HttpApi it reports the wait to the background-work observer, then
+// parks until the test ends the wait — the moment the real client returns
+// once the last job's notification turn has run.
+class BackgroundWorkPromptClient implements OpencodePromptClient {
+  public readonly calls: AbortSignal[] = [];
+  public observer: BackgroundWorkObserver | null = null;
+  private complete: ((value: unknown) => void) | null = null;
+  public constructor(
+    private readonly subscription: OpencodeEventSubscription,
+    private readonly reportPending: boolean,
+  ) {}
+  public async createSession(_directory: string, _options: OpencodeRunnerOptions): Promise<string> {
+    return "session-fake";
+  }
+  public async interrupt(_sessionId: string): Promise<void> {}
+  public prompt(
+    _sessionId: string,
+    _prompt: string,
+    _options: OpencodeRunnerOptions,
+    _schema?: object,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    this.calls.push(signal as AbortSignal);
+    if (this.reportPending) {
+      queueMicrotask(() => this.observer?.backgroundWorkStarted());
+    }
+    return new Promise<unknown>((resolve, reject) => {
+      this.complete = resolve;
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }
+  public completePrompt(value: unknown): void {
+    this.complete?.(value);
+  }
+  public async subscribeEvents(_directory: string): Promise<OpencodeEventSubscription> {
+    return this.subscription;
+  }
+}
+
+// Hands the runner's background-work observer to the client, as the real
+// factory does, and insists the runner passed one.
+class ObserverHandingClientFactory implements OpencodeClientFactory {
+  public constructor(private readonly client: BackgroundWorkPromptClient) {}
+  public async create(_baseUrl: string, _auth: OpencodeServerAuth, backgroundWork?: BackgroundWorkObserver): Promise<OpencodePromptClient> {
+    if (backgroundWork === undefined) {
+      throw new Error("the runner must pass a background-work observer");
+    }
+    this.client.observer = backgroundWork;
+    return this.client;
+  }
+}
+
+describe("OpencodeSdkRunner stall watchdog vs background work", () => {
+  function buildRunner(port: number, reportPending: boolean): { runner: OpencodeSdkRunner; handle: RecordingHandle; subscription: PushableEventSubscription; client: BackgroundWorkPromptClient } {
+    const handle = new RecordingHandle(port);
+    const subscription = new PushableEventSubscription();
+    const client = new BackgroundWorkPromptClient(subscription, reportPending);
+    // threshold 1s, tool stall 5s, cumulative idle budget 2s, ZERO stall
+    // retries so a model-stall abort is terminal and easy to assert on
+    const runner = new OpencodeSdkRunner(new FakeSpawner(handle), new ObserverHandingClientFactory(client), () => port, null, noopLogger, undefined, 1_000, 5_000, 2_000, 0);
+    return { runner, handle, subscription, client };
+  }
+
+  const runOptions: OpencodeRunnerOptions = { agentId: "build", modelId: "zai-coding-plan/glm-5.4", runId: "run-1", consumerId: "c-1", maxInputRounds: 0 };
+
+  it("keeps the attempt alive while the agent is idle with background work pending past the cumulative model-idle budget", async () => {
+    vi.useFakeTimers();
+    try {
+      const { runner, handle, subscription, client } = buildRunner(44080, true);
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", runOptions, controller.signal);
+      let settled: "resolved" | "rejected" | null = null;
+      outcome.then(() => { settled = "resolved"; }, () => { settled = "rejected"; });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.calls).toHaveLength(1);
+
+      // six cumulative-idle budgets of total session silence while the job
+      // runs: the production incident was a spec implementation waiting on
+      // five exploration subagents and a dependency install
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(settled).toBeNull();
+      expect(client.calls[0]!.aborted).toBe(false);
+
+      // the last job completes; OpenCode starts the agent (the event reaches
+      // the watchdog first), its turn runs and ends, and the client's
+      // quiescence wait returns
+      subscription.push(sessionEvent("session.execution.started"));
+      client.observer?.backgroundWorkEnded();
+      client.completePrompt("done");
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(outcome).resolves.toBeUndefined();
+      expect(handle.killed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still aborts a silently idle session with ModelStreamStalledError when no background work is reported", async () => {
+    vi.useFakeTimers();
+    try {
+      const { runner, client } = buildRunner(44081, false);
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", runOptions, controller.signal);
+      const expectation = expect(outcome).rejects.toThrow(/opencode model stream appeared stalled/);
+
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(2_001);
+      await expectation;
+
+      expect(client.calls[0]!.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes stall detection when session.execution.started shows a job notification started the agent mid-wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const { runner, subscription, client } = buildRunner(44082, true);
+      const controller = new AbortController();
+      const outcome = runner.run("/wt", "x", runOptions, controller.signal);
+      let settled: "resolved" | "rejected" | null = null;
+      outcome.then(() => { settled = "resolved"; }, () => { settled = "rejected"; });
+
+      await vi.advanceTimersByTimeAsync(0);
+      // paused while the job runs: well past the budget, no abort
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toBeNull();
+
+      // the agent is running again, and the client has not polled yet: the
+      // event alone re-arms detection, because the resumed turn can stall too
+      subscription.push(sessionEvent("session.execution.started"));
+      const expectation = expect(outcome).rejects.toThrow(/opencode model stream appeared stalled/);
+      await vi.advanceTimersByTimeAsync(2_001);
+      await expectation;
+      expect(client.calls[0]!.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ending a run: the session is interrupted before its server is killed
+// ---------------------------------------------------------------------------
+
+describe("OpencodeSdkRunner ends a run by interrupting its session before killing its server", () => {
+  // A shared trail of the two shutdown calls, written by the fake server handle
+  // and the fake client, so a test can assert their order.
+  function build(port: number): { runner: OpencodeSdkRunner; trail: string[]; handle: RecordingHandle; client: FakePromptClient } {
+    const trail: string[] = [];
+    const handle = new RecordingHandle(port);
+    const kill = handle.kill.bind(handle);
+    handle.kill = () => {
+      trail.push("kill");
+      kill();
+    };
+    const client = new FakePromptClient(undefined);
+    client.interrupt = async (sessionId: string) => {
+      trail.push(`interrupt:${sessionId}`);
+    };
+    const runner = new OpencodeSdkRunner(new FakeSpawner(handle), new FakeClientFactory(client), () => port);
+    return { runner, trail, handle, client };
+  }
+
+  const shutdownOptions: OpencodeRunnerOptions = { agentId: "build", modelId: "provider/model", runId: "run-1", consumerId: "c-1", maxInputRounds: 0 };
+
+  it("interrupts the session, then kills the server, when the run completes", async () => {
+    const { runner, trail } = build(44110);
+    await runner.run("/wt", "x", shutdownOptions);
+    expect(trail).toEqual(["interrupt:session-fake", "kill"]);
+  });
+
+  it("interrupts the session, then kills the server, when the run is aborted mid-turn", async () => {
+    // A server that dies with the turn still running leaves the session busy
+    // in the shared session store, and the user's OpenCode service resumes it
+    // on its next start: an unsupervised agent with no run and no timeout.
+    const { runner, trail, client } = build(44111);
+    client.prompt = (_sessionId, _prompt, _options, _schema, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    const controller = new AbortController();
+    const outcome = runner.run("/wt", "x", shutdownOptions, controller.signal);
+    const expectation = expect(outcome).rejects.toThrow(/run aborted/);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort(new Error("run aborted"));
+    await expectation;
+    expect(trail).toEqual(["interrupt:session-fake", "kill"]);
+  });
+
+  it("interrupts the session exactly once when the abort and the run's end race", async () => {
+    const { runner, trail, client } = build(44114);
+    client.prompt = (_sessionId, _prompt, _options, _schema, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    const controller = new AbortController();
+    const outcome = runner.run("/wt", "x", shutdownOptions, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort(new Error("run aborted"));
+    await expect(outcome).rejects.toThrow(/run aborted/);
+    expect(trail).toEqual(["interrupt:session-fake", "kill"]);
+  });
+
+  it("still completes the run and kills the server when the interrupt throws", async () => {
+    const { runner, trail, handle, client } = build(44112);
+    client.interrupt = async () => {
+      throw new Error("server already gone");
+    };
+    await expect(runner.run("/wt", "x", shutdownOptions)).resolves.toBeUndefined();
+    expect(trail).toEqual(["kill"]);
+    expect(handle.killed).toBe(true);
+  });
+
+  it("kills the server after a bounded wait when the interrupt never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      const { runner, trail, handle, client } = build(44113);
+      client.interrupt = () => new Promise<void>(() => {});
+      const outcome = runner.run("/wt", "x", shutdownOptions);
+      await vi.advanceTimersByTimeAsync(SERVER_INTERRUPT_TIMEOUT_MS - 1);
+      expect(handle.killed).toBe(false);
+      await vi.advanceTimersByTimeAsync(2);
+      await expect(outcome).resolves.toBeUndefined();
+      expect(trail).toEqual(["kill"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("interruptSessionThenKill", () => {
+  function request(trail: string[], interrupt: SessionShutdownRequest["interrupt"], timeoutMs = 1_000): SessionShutdownRequest {
+    return { interrupt, timeoutMs, kill: () => trail.push("kill") };
+  }
+
+  it("kills only once the interrupt has settled", async () => {
+    const trail: string[] = [];
+    await interruptSessionThenKill(request(trail, () => new Promise<void>((resolve) => resolve())));
+    expect(trail).toEqual(["kill"]);
+  });
+
+  it("keeps the order when the interrupt resolves asynchronously", async () => {
+    const trail: string[] = [];
+    await interruptSessionThenKill(
+      request(trail, () => new Promise<void>((resolve) => setTimeout(() => { trail.push("interrupted"); resolve(); }, 10)), 1_000),
+    );
+    expect(trail).toEqual(["interrupted", "kill"]);
+  });
+
+  it("kills when the interrupt rejects", async () => {
+    const trail: string[] = [];
+    await interruptSessionThenKill(request(trail, async () => { throw new Error("refused"); }));
+    expect(trail).toEqual(["kill"]);
+  });
+
+  it("abandons a silent interrupt after the timeout, then kills", async () => {
+    vi.useFakeTimers();
+    try {
+      const trail: string[] = [];
+      const done = interruptSessionThenKill(request(trail, () => new Promise<void>(() => {}), 5_000));
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(trail).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await done;
+      expect(trail).toEqual(["kill"]);
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }

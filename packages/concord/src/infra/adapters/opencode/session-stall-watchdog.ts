@@ -33,6 +33,34 @@ import type { OpencodeEvent } from "./opencode-sdk-runner";
 // so the watchdog DOES abort the attempt there with a ToolStreamStalledError,
 // surfacing the hang as a fast, diagnosable failure instead of waiting out the
 // run timeout.
+//
+// One in-flight tool is NOT a hang, however long it stays silent: the per-run
+// ask_question tool blocks until a human submits the form, and opencode emits
+// no session event while it waits. Observed in production as a scoping run
+// that asked the operator a question and was killed 15 minutes later with
+// "tool stream appeared stalled" while its form was still pending — the exact
+// opposite of the run-input contract (a user may take up to a full day to
+// answer; the execution clock is paused through PausableRunTimeout and the MCP
+// timeout is sized to the input-wait bound). So the runner brackets every
+// ask_question call with beginInputWait()/endInputWait(), and while an input
+// wait is in progress this watchdog neither aborts nor accounts idle time. The
+// run's own input-wait bound (RunInputTimeoutAbortReason) is what ends an
+// unanswered question.
+//
+// A third silent phase is a BACKGROUND WORK wait. An agent may background a
+// shell command (a test suite, a build) or launch subagents without waiting
+// for them and end its turn to await their results. The tool that started the
+// job completes immediately (tool.called is matched by tool.success), so no
+// tool is in flight; OpenCode keeps the job running and, when it finishes,
+// delivers a completion notification and starts the agent again. Until then
+// the session is silent by design — for as long as the jobs take, which can
+// exceed the model-idle budget — and counting that silence would abort a
+// healthy run as a dead provider stream. So the client brackets the wait with
+// beginBackgroundWork()/endBackgroundWork(), and while background work is
+// pending this watchdog neither aborts nor accounts idle time. The pause ends
+// the moment the agent is seen running again (session.execution.started), so a
+// stalled resumed turn is still detected; the run's own AbortSignal is what
+// bounds a job that never finishes.
 
 // opencode event types that bracket tool execution, from the OpenCode 2.x
 // V2Event union (https://opencode.ai/docs/api): `session.tool.called` when a
@@ -44,6 +72,9 @@ import type { OpencodeEvent } from "./opencode-sdk-runner";
 const TOOL_CALLED = "session.tool.called";
 const TOOL_SUCCESS = "session.tool.success";
 const TOOL_FAILED = "session.tool.failed";
+// Emitted whenever an agent turn starts, including the one OpenCode starts by
+// itself after a background job's completion notification.
+const EXECUTION_STARTED = "session.execution.started";
 
 // Default ratio of tool-stall timeout to model-idle threshold when a caller does
 // not pass an explicit toolStallTimeoutMs. Keeps tests that shorten the model
@@ -108,6 +139,13 @@ export interface StallWatchdogSnapshot {
   readonly toolStallTimeoutMs: number;
   readonly cumulativeModelIdleMs: number;
   readonly maxCumulativeModelIdleMs: number;
+  // True while an ask_question call is parked on a human. A large idleMs next
+  // to it is an expected wait, not a hang.
+  readonly awaitingInput: boolean;
+  // True while the agent is idle with background work still pending (a
+  // backgrounded command, running subagents). A large idleMs next to it is an
+  // expected wait, not a stall.
+  readonly backgroundWork: boolean;
 }
 
 // Minimal handle the watchdog needs to abort the in-flight prompt attempt. The
@@ -115,6 +153,24 @@ export interface StallWatchdogSnapshot {
 // the watchdog only ever aborts it, never reads its signal.
 export interface StallAbortTarget {
   abort(reason?: unknown): void;
+}
+
+// The slice of the watchdog the ask_question wiring needs: bracket a human
+// input wait so stall detection is suspended for exactly that period. Kept as
+// an interface so the run-input decorator depends on the contract, not on the
+// concrete watchdog.
+export interface InputWaitAwareStallWatchdog {
+  beginInputWait(): void;
+  endInputWait(): void;
+}
+
+// The slice of the watchdog the OpenCode client needs: bracket the wait for
+// background work so stall detection is suspended for exactly that period.
+// Kept as an interface so the client depends on the contract, not on the
+// concrete watchdog.
+export interface BackgroundWorkAwareStallWatchdog {
+  beginBackgroundWork(): void;
+  endBackgroundWork(): void;
 }
 
 export interface StallWatchdogDeps {
@@ -137,7 +193,7 @@ export class TimeoutStallScheduler implements StallScheduler {
   }
 }
 
-export class SessionStallWatchdog {
+export class SessionStallWatchdog implements InputWaitAwareStallWatchdog, BackgroundWorkAwareStallWatchdog {
   private readonly clock: () => number;
   private readonly scheduler: StallScheduler;
   private readonly logger: Logger;
@@ -160,6 +216,20 @@ export class SessionStallWatchdog {
   // contributes nothing further.
   private cumulativeModelIdleMs = 0;
   private idleEpisodeAccountedMs = 0;
+
+  // True between beginInputWait() and endInputWait(): the ask_question tool is
+  // parked on a human and the session is silent by design. Owned exclusively by
+  // that pair — deliberately NOT reset by beginAttempt, because a retried
+  // prompt attempt can start while the previous attempt's question is still
+  // pending server-side; only disarm (run end) clears it outright.
+  private awaitingInput = false;
+
+  // True between beginBackgroundWork() and endBackgroundWork(): the agent has
+  // ended its turn with background jobs still running and the session is
+  // silent until OpenCode notifies it of a completion. Cleared by the event
+  // that shows the agent running again, by a new attempt (which re-sends the
+  // prompt), and by disarm at run end.
+  private backgroundWorkPending = false;
 
   public constructor(
     modelIdleThresholdMs: number,
@@ -201,12 +271,18 @@ export class SessionStallWatchdog {
     this.pendingTools = 0;
     this.cumulativeModelIdleMs = 0;
     this.idleEpisodeAccountedMs = 0;
+    this.awaitingInput = false;
+    this.backgroundWorkPending = false;
   }
 
   public beginAttempt(target: StallAbortTarget): void {
     this.attempt = target;
     this.pendingTools = 0;
     this.lastActivityAt = this.clock();
+    // A new attempt sends a prompt, so the agent is about to run: whatever
+    // background work the previous attempt waited for, the client re-reports
+    // it once this turn has ended.
+    this.backgroundWorkPending = false;
     // A new attempt starts a fresh idle episode; the cumulative budget
     // intentionally persists across attempts within the run.
     this.idleEpisodeAccountedMs = 0;
@@ -218,6 +294,67 @@ export class SessionStallWatchdog {
     this.clearTimer();
   }
 
+  // Marks the start of a human input wait (the ask_question tool has been
+  // invoked and now blocks on the operator). While the wait is in progress
+  // onFire() neither aborts nor accounts idle time: a silent session is the
+  // expected state, not a stall, and the run's own input-wait bound is what
+  // ends an unanswered question. Inert while disarmed — there is nothing to
+  // protect and no timer to keep alive.
+  public beginInputWait(): void {
+    if (!this.armed) {
+      return;
+    }
+    this.awaitingInput = true;
+  }
+
+  // Marks the end of a human input wait (the form was answered, or the wait
+  // was aborted). The idle clock restarts from now — mirroring
+  // PausableRunTimeout.resume(), which restarts the execution clock with its
+  // remaining budget — so the question's silence can never be charged against
+  // the tool-stall window or the cumulative model-idle budget of whatever the
+  // agent does next. Inert while disarmed.
+  public endInputWait(): void {
+    if (!this.armed) {
+      return;
+    }
+    this.awaitingInput = false;
+    this.lastActivityAt = this.clock();
+    this.idleEpisodeAccountedMs = 0;
+    if (this.attempt !== null) {
+      this.schedule();
+    }
+  }
+
+  // Marks the start of a background-work wait: the agent has ended its turn
+  // while background jobs are still running and the session will stay silent
+  // until OpenCode delivers a completion notification. Like an input wait, the
+  // silence is the expected state, not a stall — neither abort nor idle
+  // accounting applies, and the run's own AbortSignal bounds a job that never
+  // finishes. Inert while disarmed.
+  public beginBackgroundWork(): void {
+    if (!this.armed) {
+      return;
+    }
+    this.backgroundWorkPending = true;
+  }
+
+  // Marks the end of a background-work wait (the last job finished and its
+  // notification turn ended, or the client is about to wait through a turn the
+  // agent may be running). Restarts the idle clock from now, like
+  // endInputWait(), so the wait's silence is never charged against what the
+  // agent does next. Inert while disarmed.
+  public endBackgroundWork(): void {
+    if (!this.armed) {
+      return;
+    }
+    this.backgroundWorkPending = false;
+    this.lastActivityAt = this.clock();
+    this.idleEpisodeAccountedMs = 0;
+    if (this.attempt !== null) {
+      this.schedule();
+    }
+  }
+
   public observe(event: OpencodeEvent): void {
     if (!this.armed) {
       return;
@@ -225,6 +362,12 @@ export class SessionStallWatchdog {
     this.lastActivityAt = this.clock();
     this.lastEventType = event.type;
     this.idleEpisodeAccountedMs = 0;
+    if (event.type === EXECUTION_STARTED) {
+      // The agent is running again — most likely OpenCode started it because a
+      // background job completed — so stall detection must be live for that
+      // turn even before the client's next poll notices.
+      this.backgroundWorkPending = false;
+    }
     this.adjustToolBalance(event.type);
     // Reschedule so the deadline always tracks the most recent activity.
     if (this.attempt !== null) {
@@ -250,6 +393,33 @@ export class SessionStallWatchdog {
 
   private onFire(): void {
     if (!this.armed || this.attempt === null) {
+      return;
+    }
+    // The ask_question tool is parked on a human: the session is silent by
+    // design, so neither the tool-stall window nor the model-idle budget may
+    // run. Keep re-arming so detection resumes on endInputWait() and a debug
+    // heartbeat keeps the parked run visible in the logs.
+    if (this.awaitingInput) {
+      this.logger.debug("opencode-runner", "run input wait in progress; stall detection paused", {
+        idleMs: this.clock() - this.lastActivityAt,
+        pendingTools: this.pendingTools,
+        lastEventType: this.lastEventType,
+      });
+      this.schedule();
+      return;
+    }
+    // Background jobs are running and the agent is waiting on them: the
+    // session is silent by design until OpenCode notifies it of a completion.
+    // Keep re-arming so detection resumes the moment the agent runs again
+    // (endBackgroundWork, or the session.execution.started event) and a debug
+    // heartbeat keeps the waiting run visible in the logs.
+    if (this.backgroundWorkPending) {
+      this.logger.debug("opencode-runner", "background work in progress; stall detection paused", {
+        idleMs: this.clock() - this.lastActivityAt,
+        pendingTools: this.pendingTools,
+        lastEventType: this.lastEventType,
+      });
+      this.schedule();
       return;
     }
     const idleMs = this.clock() - this.lastActivityAt;
@@ -345,6 +515,8 @@ export class SessionStallWatchdog {
       toolStallTimeoutMs: this.toolStallTimeoutMs,
       cumulativeModelIdleMs: this.cumulativeModelIdleMs,
       maxCumulativeModelIdleMs: this.maxCumulativeModelIdleMs,
+      awaitingInput: this.awaitingInput,
+      backgroundWork: this.backgroundWorkPending,
     };
   }
 

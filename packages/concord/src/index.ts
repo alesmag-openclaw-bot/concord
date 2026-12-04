@@ -15,6 +15,7 @@ export {
   type AnswerValue,
   type AnswerMap,
   type FormDefinition,
+  type FormImage,
 } from "./domain/entities/run-form";
 
 export { type EventTemplateDescriptor, type EventTemplateEmission, type FieldOption } from "./domain/event-template";
@@ -347,6 +348,11 @@ export { WorktreeGarbageCollector, DEFAULT_WORKTREE_GC_MAX_AGE_MS, type Worktree
 export {
   OpencodeSdkRunner,
   HttpApiV2OpencodeClientFactory,
+  awaitSessionQuiescence,
+  BACKGROUND_WORK_POLL_MS,
+  type BackgroundWorkObserver,
+  type SessionQuiescenceProbe,
+  type SessionQuiescenceRequest,
   type OpencodeServerSpawner,
   type OpencodeClientFactory,
   type OpencodeServerAuth,
@@ -468,6 +474,7 @@ export {
   type AnswerValueDto,
   type AnswerMapDto,
   type RunFormDto,
+  type FormImageDto,
   type RunUpdateDto,
   type EventTemplateDto,
   type FieldOptionDto,

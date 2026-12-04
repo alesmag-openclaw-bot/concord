@@ -14,6 +14,7 @@ import { RunInputMcpServer, RUN_TOOLS_MCP_SERVER_NAME } from "./run-input-mcp-se
 import { RunUpdateMcpServer } from "./run-update-mcp-server";
 import type { RunActivityEmitter } from "./run-activity-emitter";
 import { NoOpRunActivityEmitter } from "./run-activity-emitter";
+import { StallWatchdogPausingRunInput } from "./stall-watchdog-pausing-run-input";
 import {
   SessionStallWatchdog,
   ToolStreamStalledError,
@@ -64,14 +65,16 @@ const PROMPT_RETRY_INITIAL_DELAY_MS = 2_000;
 const PROMPT_RETRY_MAX_DELAY_MS = 60_000;
 const PROMPT_RETRY_BACKOFF_MULTIPLIER = 2;
 // How many times promptWithStructuredOutputNudges re-prompts the session after
-// the agent ends a turn without the required JSON object. OpenCode 2.x marks a
-// session idle the moment the agent ends its turn, but an agent may end a turn
-// mid-task on purpose ("the integration suite is running in the background;
-// I'll resume when it finishes") because it wrongly assumes an external driver
-// will wake it. Nothing does: the follow-up prompt is that driver. Each nudge
-// tells the agent to continue inside a single turn and deliver the JSON;
-// the budget bounds a model that keeps ending turns, and the run's own
-// AbortSignal bounds the total time.
+// the agent ends a turn without the required JSON object. Each prompt turn is
+// followed by the quiescence wait (see awaitSessionQuiescence), so by the time
+// a turn is classified every background job the agent started has finished and
+// every turn its completion notification started has run. What remains is an
+// agent that stopped for good without the JSON — on purpose ("here is what I
+// found") or because it wrongly assumes an external driver will wake it.
+// Nothing does: the follow-up prompt is that driver. Each nudge tells the
+// agent to continue inside a single turn and deliver the JSON; the budget
+// bounds a model that keeps ending turns, and the run's own AbortSignal bounds
+// the total time.
 export const MAX_STRUCTURED_OUTPUT_NUDGES = 5;
 // How many times createSessionWithRetry re-issues POST /api/session after the
 // freshly spawned opencode server answers HTTP 503 {"code":"service_starting"}.
@@ -129,8 +132,35 @@ export interface OpencodeEventSubscription {
 }
 
 export interface OpencodeClientFactory {
-  create(baseUrl: string, auth: OpencodeServerAuth): Promise<OpencodePromptClient>;
+  // The background-work observer is optional only to keep existing custom
+  // factories source-compatible; the runner always passes one.
+  create(baseUrl: string, auth: OpencodeServerAuth, backgroundWork?: BackgroundWorkObserver): Promise<OpencodePromptClient>;
 }
+
+// Lets the OpenCode client report the state of a turn that ended with
+// background work still running (a backgrounded command, subagents launched
+// without waiting), so the runner's stall watchdog treats the wait as
+// expected silence instead of a dead model stream (see
+// BackgroundWorkAwareStallWatchdog). The client calls backgroundWorkStarted
+// only once it has observed BOTH the agent idle and work pending, and
+// backgroundWorkEnded before every wait through which the agent may run — so
+// detection stays live for the turn OpenCode starts when a job completes.
+export interface BackgroundWorkObserver {
+  backgroundWorkStarted(): void;
+  backgroundWorkEnded(): void;
+}
+
+const NO_OP_BACKGROUND_WORK: BackgroundWorkObserver = {
+  backgroundWorkStarted: () => {},
+  backgroundWorkEnded: () => {},
+};
+
+// Cadence of the quiescence poll while the agent is idle and background work
+// is still running (see awaitSessionQuiescence). The wait endpoint returns at
+// once when the agent is idle, so the poll is what spaces out the checks;
+// OpenCode itself starts the agent the moment a job completes — the poll only
+// bounds how soon the runner notices, never when the agent resumes.
+export const BACKGROUND_WORK_POLL_MS = 2_000;
 
 // OpenCode 2.x servers require HTTP Basic auth on every API route. The runner
 // owns the spawned process, so it pins the server password through the
@@ -231,7 +261,7 @@ type LongLivedRequest = {
   readonly signal: AbortSignal | undefined;
 };
 
-type LongLivedFetch = (request: LongLivedRequest) => Promise<LongLivedResponse>;
+export type LongLivedFetch = (request: LongLivedRequest) => Promise<LongLivedResponse>;
 
 function createLongLivedFetch(): Promise<LongLivedFetch> {
   return importUndici("undici").then((undici) => {
@@ -263,10 +293,18 @@ const SSE_RECONNECT_MAX_DELAY_MS = 30_000;
 export class HttpApiV2OpencodeClientFactory implements OpencodeClientFactory {
   private fetchPromise: Promise<LongLivedFetch> | null = null;
 
-  public async create(baseUrl: string, auth: OpencodeServerAuth): Promise<OpencodePromptClient> {
+  public constructor(private readonly backgroundWorkPollMs: number = BACKGROUND_WORK_POLL_MS) {}
+
+  public async create(baseUrl: string, auth: OpencodeServerAuth, backgroundWork?: BackgroundWorkObserver): Promise<OpencodePromptClient> {
     const fetchFn = await this.longLivedFetch();
     const authorization = `Basic ${Buffer.from(`${V2_AUTH_USERNAME}:${auth.password}`, "utf8").toString("base64")}`;
-    const api = new V2HttpApi(baseUrl, authorization, fetchFn);
+    const api = new V2HttpApi(
+      baseUrl,
+      authorization,
+      fetchFn,
+      backgroundWork ?? NO_OP_BACKGROUND_WORK,
+      this.backgroundWorkPollMs,
+    );
     return {
       createSession: (directory, options) => api.createSession(directory, options),
       prompt: (sessionId, promptText, options, schema, signal) => api.prompt(sessionId, promptText, schema, signal),
@@ -287,7 +325,10 @@ export class HttpApiV2OpencodeClientFactory implements OpencodeClientFactory {
 // (https://opencode.ai/docs/api). The endpoints the runner drives:
 //   POST /api/session                                   — create (agent + model + location)
 //   POST /api/session/{id}/prompt                       — enqueue the user message
-//   POST /api/experimental/session/{id}/wait            — block until the session is idle
+//   POST /api/experimental/session/{id}/wait            — block until the agent stops running
+//   GET  /api/experimental/job?sessionID=&status=running&descendants=true
+//                                                       — background jobs still running
+//   GET  /api/session/{id}/inbox                        — items not yet delivered to the agent
 //   GET  /api/session/{id}/message                      — newest-first message list
 //   POST /api/session/{id}/interrupt                    — stop in-flight execution
 //   GET  /api/event                                     — SSE event stream
@@ -295,11 +336,16 @@ export class HttpApiV2OpencodeClientFactory implements OpencodeClientFactory {
 // no longer exists in 2.x: agent and model move to session creation, the prompt
 // body is plain text, and structured output is requested through the prompt
 // text and parsed from the final assistant message.
-class V2HttpApi {
+// Exported for the module's tests, which drive it against a scripted HTTP
+// server; the composition root reaches it through
+// HttpApiV2OpencodeClientFactory only.
+export class V2HttpApi {
   public constructor(
     private readonly baseUrl: string,
     private readonly authorization: string,
     private readonly fetchFn: LongLivedFetch,
+    private readonly backgroundWork: BackgroundWorkObserver,
+    private readonly backgroundWorkPollMs: number,
   ) {}
 
   public async createSession(directory: string, options: OpencodeRunnerOptions): Promise<string> {
@@ -323,7 +369,21 @@ class V2HttpApi {
     // parsed out of the final assistant message (see extractStructuredOutput).
     const sendTurn = async (turnPrompt: string): Promise<unknown> => {
       await this.request("POST", `/api/session/${sessionId}/prompt`, { text: turnPrompt }, signal);
-      await this.request("POST", `/api/experimental/session/${sessionId}/wait`, undefined, signal);
+      // A turn is over only once the session is quiescent — the agent idle
+      // AND no background work left that OpenCode would resume it for. The
+      // message list read afterwards therefore includes every turn a
+      // completion notification started, so the final assistant text (and
+      // any structured output) is the agent's actual conclusion.
+      await awaitSessionQuiescence({
+        sessionId,
+        probe: {
+          awaitAgentIdle: (id) => this.awaitAgentIdle(id, signal),
+          backgroundWorkPending: (id) => this.backgroundWorkPending(id, signal),
+        },
+        backgroundWork: this.backgroundWork,
+        signal,
+        pollMs: this.backgroundWorkPollMs,
+      });
       const payload = await this.request("GET", `/api/session/${sessionId}/message`, undefined, signal);
       return (payload as { data?: unknown }).data;
     };
@@ -340,6 +400,29 @@ class V2HttpApi {
 
   public async interrupt(sessionId: string): Promise<void> {
     await this.request("POST", `/api/session/${sessionId}/interrupt`, undefined, undefined);
+  }
+
+  // Resolves once the session's agent is not running in the server: at once
+  // when it is already idle, and by blocking through a running turn otherwise.
+  private async awaitAgentIdle(sessionId: string, signal: AbortSignal | undefined): Promise<void> {
+    await this.request("POST", `/api/experimental/session/${sessionId}/wait`, undefined, signal);
+  }
+
+  // True while background jobs owned by the session or by its subagents are
+  // still running, or while the session's inbox holds an item the agent has
+  // not been given yet. Either means OpenCode will start the agent again.
+  private async backgroundWorkPending(sessionId: string, signal: AbortSignal | undefined): Promise<boolean> {
+    const jobs = await this.request(
+      "GET",
+      `/api/experimental/job?sessionID=${sessionId}&status=running&descendants=true`,
+      undefined,
+      signal,
+    );
+    if (dataListLength(jobs, "/api/experimental/job") > 0) {
+      return true;
+    }
+    const inbox = await this.request("GET", `/api/session/${sessionId}/inbox`, undefined, signal);
+    return dataListLength(inbox, "/api/session/{id}/inbox") > 0;
   }
 
   public async subscribeEvents(directory: string): Promise<OpencodeEventSubscription> {
@@ -407,6 +490,123 @@ class V2HttpApi {
     }
     return await response.json();
   }
+}
+
+// Length of the `data` list in an OpenCode list response. A response of any
+// other shape is a contract change and must fail the run loudly: reading it
+// as "nothing pending" would end runs while OpenCode is about to resume them —
+// the very failure this module's quiescence wait exists to prevent.
+function dataListLength(payload: unknown, endpoint: string): number {
+  const data = (payload as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data)) {
+    throw new UnexpectedStateError(`opencode GET ${endpoint} returned no data array: ${describeJson(payload)}`);
+  }
+  return data.length;
+}
+
+// What the quiescence wait needs to observe a session, as V2HttpApi provides
+// it over the OpenCode HTTP API.
+export interface SessionQuiescenceProbe {
+  // Resolves once the session's agent is not running in the server: at once
+  // when it is already idle, and by blocking through a running turn otherwise.
+  awaitAgentIdle(sessionId: string): Promise<void>;
+  // True while background jobs owned by the session or its subagents are still
+  // running, or the session's inbox holds an item not yet delivered.
+  backgroundWorkPending(sessionId: string): Promise<boolean>;
+}
+
+export interface SessionQuiescenceRequest {
+  readonly sessionId: string;
+  readonly probe: SessionQuiescenceProbe;
+  readonly backgroundWork: BackgroundWorkObserver;
+  readonly signal: AbortSignal | undefined;
+  readonly pollMs: number;
+}
+
+// One observation pass: the agent idle, then nothing left that would resume it.
+async function quiescentPass(request: SessionQuiescenceRequest): Promise<boolean> {
+  await request.probe.awaitAgentIdle(request.sessionId);
+  return !(await request.probe.backgroundWorkPending(request.sessionId));
+}
+
+// Waits until a turn's work is over in OpenCode's own terms. The wait endpoint
+// returns as soon as the agent stops, yet an agent may end its turn with
+// background work still running — a shell command it backgrounded, subagents
+// it launched without waiting — expecting to be resumed with the results.
+// OpenCode does exactly that: it keeps the jobs running and, each time one
+// finishes, delivers a completion notification and starts the agent again.
+// But nothing resumes a server that no longer exists, and runSession kills the
+// server as soon as prompt() resolves. Observed on 2026-12-03: a spec
+// implementation ended its turn 2m40s in ("I'll continue once they report
+// back") with five exploration subagents and a dependency install still
+// running; the run was recorded SUCCEEDED with no code and its jobs died.
+//
+// So a turn ends only when the session is QUIESCENT: the agent idle, no
+// running job left, nothing queued in the inbox. While work is pending the
+// loop polls, and the next pass's wait covers the turn a completion
+// notification starts. Two consecutive quiet passes are required: a job that
+// finishes between the idle wait and the checks starts the agent within
+// milliseconds, and the second pass's wait is what covers that turn. The
+// run's own AbortSignal bounds the total wait — a job that never finishes
+// ends with the run.
+//
+// The observer brackets the silent stretches only. Each iteration first
+// reports the wait over, which also restarts the watchdog's idle clock, so no
+// idle time accrues across polls; then, only once the agent is observed idle
+// with work pending, reports the wait — so the watchdog never reads the
+// expected silence as a dead model stream, yet stays live for every turn the
+// agent actually runs.
+export async function awaitSessionQuiescence(request: SessionQuiescenceRequest): Promise<void> {
+  for (;;) {
+    request.backgroundWork.backgroundWorkEnded();
+    if ((await quiescentPass(request)) && (await quiescentPass(request))) {
+      return;
+    }
+    request.backgroundWork.backgroundWorkStarted();
+    await abortableDelay(request.pollMs, request.signal);
+  }
+}
+
+// How long to wait for the session interrupt before killing the server
+// regardless. A healthy server answers within milliseconds; a wedged one must
+// not hold up the run's end.
+export const SERVER_INTERRUPT_TIMEOUT_MS = 5_000;
+
+export interface SessionShutdownRequest {
+  // Asks the server to stop the session's agent; resolves when the session is
+  // recorded as interrupted, or rejects when the server cannot be reached.
+  interrupt: () => Promise<void>;
+  // Kills the server process. Always runs, exactly once, after the interrupt
+  // has settled or timed out.
+  kill: () => void;
+  readonly timeoutMs: number;
+}
+
+// Ends a run's session before its server dies. OpenCode keeps a session that
+// was mid-turn when its server went away marked busy, and resumes it on the
+// next start of a service that can see it — which, for sessions spawned by
+// headless runs sharing the user's session store, is the user's own OpenCode
+// service. The interrupt is what turns "busy" into "interrupted" and cancels
+// the session's background jobs; the kill that follows then has nothing left
+// to abandon. Both the interrupt's failure and its silence are tolerated: a
+// server that cannot be interrupted must still be killed.
+export async function interruptSessionThenKill(request: SessionShutdownRequest): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      request.interrupt(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, request.timeoutMs);
+      }),
+    ]);
+  } catch {
+    // best-effort: the kill below is what must happen
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+  request.kill();
 }
 
 // Reads a text/event-stream body and yields each complete frame's data lines
@@ -636,8 +836,35 @@ export class OpencodeSdkRunner implements OpencodeRunner {
       throw new UnexpectedStateError("opencode session aborted before start");
     }
 
+    // Every way this run ends — a completed task, an abort, the run's timeout
+    // — goes through stopServer: the session is interrupted first, then its
+    // server is killed. A server that dies with a turn still running leaves the
+    // session "busy" in the shared session store, and the next start of the
+    // user's OpenCode service resumes it there — an unsupervised agent, with no
+    // run, no timeout and no worktree lifecycle, picking up an abandoned task
+    // days later. Observed on 2026-12-04, when a service start after a reboot
+    // revived nine sessions Concord had aborted or timed out since December 1.
+    // Interrupting records the session as interrupted and cancels its
+    // background jobs, so there is nothing left to resume. Once is enough: the
+    // abort listener starts the shutdown and the finally block awaits it.
+    let liveSession: { readonly client: OpencodePromptClient; readonly id: string } | null = null;
+    let stopped: Promise<void> | null = null;
+    const stopServer = (): Promise<void> => {
+      if (stopped === null) {
+        stopped = interruptSessionThenKill({
+          interrupt: async () => {
+            if (liveSession !== null) {
+              await liveSession.client.interrupt(liveSession.id);
+            }
+          },
+          kill: () => server.kill(),
+          timeoutMs: SERVER_INTERRUPT_TIMEOUT_MS,
+        });
+      }
+      return stopped;
+    };
     const onAbort = (): void => {
-      server.kill();
+      void stopServer();
     };
     if (signal !== undefined) {
       signal.addEventListener("abort", onAbort);
@@ -653,12 +880,19 @@ export class OpencodeSdkRunner implements OpencodeRunner {
     );
     try {
       const baseUrl = `http://${HOST}:${server.port}`;
-      const client = await this.clientFactory.create(baseUrl, auth);
+      // The client reports the stretches where the agent is idle with
+      // background work pending, so the watchdog treats that silence as
+      // expected and stays live for every turn the agent actually runs.
+      const client = await this.clientFactory.create(baseUrl, auth, {
+        backgroundWorkStarted: () => watchdog.beginBackgroundWork(),
+        backgroundWorkEnded: () => watchdog.endBackgroundWork(),
+      });
       const sessionId = await createSessionWithRetry({
         createSession: () => client.createSession(directory, options),
         maxAttempts: MAX_SESSION_CREATE_ATTEMPTS,
         delayMs: SESSION_CREATE_RETRY_DELAY_MS,
       });
+      liveSession = { client, id: sessionId };
 
       // Now that the session id is known, register the per-run tools on the
       // shared backend. post_update is always available; ask_question is
@@ -677,12 +911,21 @@ export class OpencodeSdkRunner implements OpencodeRunner {
         );
         runUpdateServer.registerTools(toolsBackend);
         if (options.maxInputRounds > 0) {
-          const runInputServer = RunInputMcpServer.boundTo(this.runInput.requestRunInput, {
-            runId: options.runId,
-            consumerId: options.consumerId,
-            portAllocator: this.portAllocator,
-            backendFactory: this.runInput.mcpBackendFactory,
-          });
+          // ask_question blocks on a human for as long as the input-wait bound
+          // allows, with no session activity meanwhile. Wrap the port so the
+          // watchdog is paused for exactly that wait — otherwise the silent
+          // in-flight call is indistinguishable from a hung tool and the
+          // attempt is aborted as a tool stall after toolStallTimeoutMs.
+          const runInputServer = RunInputMcpServer.boundTo(
+            new StallWatchdogPausingRunInput(this.runInput.requestRunInput, watchdog),
+            {
+              runId: options.runId,
+              consumerId: options.consumerId,
+              portAllocator: this.portAllocator,
+              backendFactory: this.runInput.mcpBackendFactory,
+              workingDirectory: directory,
+            },
+          );
           runInputServer.registerTools(toolsBackend);
         }
       }
@@ -745,7 +988,7 @@ export class OpencodeSdkRunner implements OpencodeRunner {
       if (signal !== undefined) {
         signal.removeEventListener("abort", onAbort);
       }
-      server.kill();
+      await stopServer();
       await closeToolsServer(toolsServer);
     }
   }
@@ -1281,9 +1524,10 @@ export function extractPromptResult(messages: unknown, structured: boolean): unk
   return outcome.text;
 }
 
-// A single prompt→wait cycle, as driven by V2HttpApi.prompt: send the prompt
-// text, block until the session goes idle, and return the session's message
-// list (newest first).
+// A single prompt turn, as driven by V2HttpApi.prompt: send the prompt text,
+// wait until the session is quiescent (the agent idle and no background work
+// left that would resume it), and return the session's message list (newest
+// first).
 export type PromptTurnSender = (promptText: string) => Promise<unknown>;
 
 export interface StructuredOutputPromptRequest {
@@ -1295,12 +1539,14 @@ export interface StructuredOutputPromptRequest {
 
 // Sends a structured-output prompt and, whenever the agent ends its turn
 // without the required JSON object, sends a bounded follow-up prompt to the
-// same session telling it to continue inside a single turn. OpenCode 2.x
-// marks a session idle as soon as the agent ends a turn, and agents legitimately
-// end turns mid-task while background work (e.g. an integration suite) runs,
-// assuming something will resume them later — nothing does. The nudge is that
-// resume: it makes the agent poll the background work to completion within the
-// turn and deliver the JSON. When the nudge budget is exhausted the original
+// same session telling it to continue inside a single turn. Each turn is
+// followed by the quiescence wait (awaitSessionQuiescence): by the time a
+// turn is classified, every background job the agent left running has
+// finished and every turn its completion notification started has run. A turn
+// that still ends without the JSON comes from an agent that stopped for good
+// while assuming something will resume it later — nothing does. The nudge is
+// that resume: it makes the agent finish the task within the turn and deliver
+// the JSON. When the nudge budget is exhausted the original
 // "no structured output" failure surfaces, so behaviour is unchanged for a
 // model that never converges. Empty and errored turns throw from
 // classifyPromptTurn exactly as before (the empty turn remains retryable by
@@ -1602,7 +1848,12 @@ export function retryDelayMs(attempt: number): number {
 // A delay that resolves early when the signal aborts, so the retry loop wakes
 // up immediately on timeout / manual abort instead of waiting out the full
 // backoff. Resolves (does not reject) — the loop re-checks signal.aborted.
-function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) {
+    return new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+  }
   if (signal.aborted) {
     return Promise.resolve();
   }

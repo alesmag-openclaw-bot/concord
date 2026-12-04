@@ -16,7 +16,16 @@ export class EmitEventInteractor implements EmitEvent {
     const id = this.idGenerator.generate();
     const datetime = this.clock.now();
     const event = new Event<unknown>(id, producerId, id, datetime, type, payload);
-    await this.sink.emit(event);
+    // This emitter serves a request (POST /api/events, and the CLI's `event
+    // emit` through it). emitDetached stores the event and prepares the
+    // matching runs before resolving, but lets their handlers execute on the
+    // dispatcher's detached track: awaiting sink.emit() here would hold the
+    // response until every matching run ends — tens of minutes for an agent
+    // run — so the caller (a browser, a tunnel such as Cloudflare with its
+    // 100 s origin timeout, a CLI) gives up on a request that in fact
+    // succeeded, and resubmits it. The run's outcome is reported on the run,
+    // never on this response.
+    await this.sink.emitDetached(event);
     return {
       id,
       producerId,

@@ -48,7 +48,11 @@ export class EmitEventTemplateInteractor implements EmitEventTemplate {
       emission.type,
       emission.payload,
     );
-    await this.sink.emit(event);
+    // Serves the dashboard's Add Event request. emitDetached stores the event
+    // and prepares the matching runs before resolving but executes their
+    // handlers on the dispatcher's detached track, so the response does not
+    // wait for a run that may last tens of minutes (see EmitEventInteractor).
+    await this.sink.emitDetached(event);
     return {
       id,
       producerId: template.producerId,

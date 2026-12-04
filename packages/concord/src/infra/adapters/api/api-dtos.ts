@@ -129,6 +129,12 @@ export interface RunFormDto {
   readonly answers: AnswerMapDto | null;
   readonly createdAt: string;
   readonly answeredAt: string | null;
+  readonly images: readonly FormImageDto[];
+}
+
+export interface FormImageDto {
+  readonly label: string;
+  readonly dataUrl: string;
 }
 
 export interface EventTemplateDto {
@@ -321,6 +327,7 @@ export function toRunFormDto(form: RunForm): RunFormDto {
     answers: form.answers === null ? null : cloneAnswers(form.answers),
     createdAt: form.createdAt.toISOString(),
     answeredAt: form.answeredAt === null ? null : form.answeredAt.toISOString(),
+    images: form.images.map((image) => ({ label: image.label, dataUrl: image.dataUrl })),
   };
 }
 

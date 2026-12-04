@@ -86,7 +86,7 @@ export class FakeWorktreeManager implements WorktreeManager {
   }
 
   public readonly safeRemovals: Array<{ readonly worktreePath: string; readonly note: string }> = [];
-  public safeRemoveOutcome: SafeWorktreeRemovalOutcome = { status: "removed", stashed: false };
+  public safeRemoveOutcome: SafeWorktreeRemovalOutcome = { status: "removed", stashed: false, rescued: false };
 
   public async safeRemove(
     worktreePath: string,

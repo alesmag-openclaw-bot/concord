@@ -364,6 +364,48 @@ describe("SubmitRunInputInteractor", () => {
       submit.submit("run-1", "f-2", { tags: ["x", "c1", "c2"] }),
     ).rejects.toBeInstanceOf(InvalidFormAnswersError);
   });
+
+  it("carries attached images onto the persisted form and keeps the event payload image-free", async () => {
+    const { runRepository, formRepository, producer, request, submit } = buildFixture("3");
+    await runRepository.save(makeRunningRun());
+
+    const definition: FormDefinition = {
+      ...makeDefinition(),
+      images: [
+        { label: "Option A — two-pane layout", dataUrl: "data:image/png;base64,AAAA" },
+        { label: "Option B — single column", dataUrl: "data:image/png;base64,BBBB" },
+      ],
+    };
+    const promise = request.request("run-1", definition);
+    const form = await waitForAsync(() => formRepository.getPendingByRun("run-1"));
+
+    expect(form.images).toHaveLength(2);
+    expect(form.images[0]).toEqual({ label: "Option A — two-pane layout", dataUrl: "data:image/png;base64,AAAA" });
+    expect(form.images[1]).toEqual({ label: "Option B — single column", dataUrl: "data:image/png;base64,BBBB" });
+
+    const emission = producer.emissions.find((entry) => entry.type === "run.input_requested");
+    expect(emission).toBeDefined();
+    const payload = emission?.payload as { images?: unknown };
+    expect(payload.images).toBeUndefined();
+
+    await submit.submit("run-1", form.id, { plan: "A", note: "looks right", extraNotes: "" });
+    const answers = await promise;
+    expect(answers).toEqual({ plan: "A", note: "looks right", extraNotes: "" });
+
+    const answered = await formRepository.getById(form.id);
+    expect(answered.images).toHaveLength(2);
+  });
+
+  it("rejects a form definition whose image entries are not image data URLs", async () => {
+    const { runRepository, request } = buildFixture("3");
+    await runRepository.save(makeRunningRun());
+
+    const definition: FormDefinition = {
+      ...makeDefinition(),
+      images: [{ label: "not an image", dataUrl: "https://example.com/pic.png" }],
+    };
+    await expect(request.request("run-1", definition)).rejects.toBeInstanceOf(InvalidFormAnswersError);
+  });
 });
 
 function makeResolvableHandle() {

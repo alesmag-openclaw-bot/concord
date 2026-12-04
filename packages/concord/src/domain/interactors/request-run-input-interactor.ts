@@ -6,6 +6,7 @@ import {
   type FieldDefinition,
   type ClosedChoiceFieldDefinition,
   type DynamicSelectFieldDefinition,
+  type FormImage,
 } from "../entities/run-form";
 import type { RequestRunInput } from "../ports/in/request-run-input";
 import type { RunRepository } from "../ports/out/run-repository";
@@ -79,6 +80,7 @@ export class RequestRunInputInteractor implements RequestRunInput {
       now,
       null,
       definition.context ?? "",
+      definition.images ?? [],
     );
     await this.formRepository.save(form);
 
@@ -170,6 +172,7 @@ function validateDefinition(definition: FormDefinition): void {
   if (!Array.isArray(definition.fields) || definition.fields.length === 0) {
     throw new InvalidFormAnswersError("Form must define at least one field");
   }
+  validateImages(definition.images);
   const keys = new Set<string>();
   for (const field of definition.fields) {
     if (keys.has(field.key)) {
@@ -184,6 +187,26 @@ function validateDefinition(definition: FormDefinition): void {
 // every input form. Exported so callers (and the ask_question tool description)
 // can stay off it; a caller that already supplies this key keeps its own field.
 export const RUN_INPUT_EXTRA_NOTES_KEY = "extraNotes";
+
+function validateImages(images: readonly FormImage[] | undefined): void {
+  if (images === undefined) {
+    return;
+  }
+  if (!Array.isArray(images)) {
+    throw new InvalidFormAnswersError("Form images must be an array when provided");
+  }
+  for (const image of images) {
+    if (typeof image.label !== "string") {
+      throw new InvalidFormAnswersError("Form image label must be a string");
+    }
+    if (typeof image.dataUrl !== "string" || image.dataUrl.length === 0) {
+      throw new InvalidFormAnswersError("Form image dataUrl must be a non-empty string");
+    }
+    if (!image.dataUrl.startsWith("data:image/")) {
+      throw new InvalidFormAnswersError("Form image dataUrl must be an image data URL");
+    }
+  }
+}
 
 function withExtraNotesField(fields: readonly FieldDefinition[]): readonly FieldDefinition[] {
   if (fields.some((field) => field.key === RUN_INPUT_EXTRA_NOTES_KEY)) {
