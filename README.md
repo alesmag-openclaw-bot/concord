@@ -248,6 +248,37 @@ app.register(new TimerProducer());
 await app.start();
 ```
 
+### Off-peak-only producers
+
+A producer that is not flagged runs from boot to shutdown, as above: it keeps
+polling while it is disabled and while the app is paused, and the engine mutes
+what it emits. A producer can instead be flagged **off-peak-only**. The engine
+then starts it only while three conditions hold together — the producer is
+enabled, the app is not paused and the current instant is off-peak — and stops
+it otherwise, so it emits nothing, muted or otherwise, until all three hold
+again. Off-peak is whatever the global peak-hours window (`peak-hours get`)
+says it is; with no window, or a window whose start equals its end, every
+instant is off-peak.
+
+The flag is persisted per producer and defaults to `false`. Only a producer a
+composition registers through `app.register()` can be flagged; the engine's
+own producers (`concord`, `concord.run-input`, `web-ui`, `cli` and
+`concord.replay`) cannot. It is set through the CLI
+(`concord producer-off-peak set --id <producerId> --value true`), the route
+`PUT /api/producers/:id/off-peak-only` or the "Off peak only" switch on the
+dashboard's Producers page — see the [QUICKSTART](./QUICKSTART.md), §8.4.
+
+The flag is for **polling producers**: those that scan on a timer and emit an
+event when they find work. A producer that emits from inside consumer runs —
+an agent consumer's inline producer, for instance — must **not** be flagged:
+the rule would stop it whenever it is peak, paused or disabled, and the
+handler that then tries to emit through it fails.
+
+The engine owns the decision, so a flagged producer needs no clock logic of
+its own. The rule is re-evaluated when peak hours change, when the app is
+paused or resumed, when one of the producer's flags is changed through the API
+or the dashboard, and at each peak boundary.
+
 ## Writing your own Registrable
 
 A `Registrable` can register multiple producers, multiple consumers, or both.

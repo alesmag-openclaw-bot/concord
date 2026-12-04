@@ -49,6 +49,7 @@ export interface ProducerDto {
   readonly id: string;
   readonly enabled: boolean;
   readonly disableable: boolean;
+  readonly offPeakOnly: boolean;
 }
 
 export interface ConsumerConfigParameter {

@@ -19,6 +19,7 @@ import { pauseGetCommand, pauseSetCommand } from "../commands/pause-command";
 import { consumerConfigSetCommand } from "../commands/consumer-config-command";
 import { consumerSecretSetCommand } from "../commands/consumer-secret-command";
 import { consumerOffPeakCommand } from "../commands/consumer-off-peak-command";
+import { producerOffPeakCommand } from "../commands/producer-off-peak-command";
 import { componentEnabledCommand, type ComponentKind } from "../commands/component-enabled-command";
 import { logsQueryCommand } from "../commands/logs-query-command";
 import { logsTailCommand } from "../commands/logs-tail-command";
@@ -73,6 +74,7 @@ export function builtinCommandHandlers(): CommandHandlers {
     "consumer-secret set": runConsumerSecretSet,
     "consumer-secret delete": runConsumerSecretDelete,
     "consumer-off-peak set": runConsumerOffPeak,
+    "producer-off-peak set": runProducerOffPeak,
     "consumer enable": (parsed) => runComponentEnabled(parsed, "consumer"),
     "consumer disable": (parsed) => runComponentEnabled(parsed, "consumer"),
     "producer enable": (parsed) => runComponentEnabled(parsed, "producer"),
@@ -231,6 +233,18 @@ async function runConsumerOffPeak(parsed: ParsedArgs): Promise<number> {
     deps: buildLocalDeps(resolveDatabasePathFromFlag(parsed)),
     consumerId,
     waitForOffPeak,
+  });
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return 0;
+}
+
+async function runProducerOffPeak(parsed: ParsedArgs): Promise<number> {
+  const producerId = requireFlag(parsed, "id");
+  const offPeakOnly = parseBooleanFlag(parsed, "value");
+  const result = await producerOffPeakCommand({
+    deps: buildLocalDeps(resolveDatabasePathFromFlag(parsed)),
+    producerId,
+    offPeakOnly,
   });
   process.stdout.write(`${JSON.stringify(result)}\n`);
   return 0;

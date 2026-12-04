@@ -63,8 +63,8 @@ describe("ApiClient — request shape", () => {
       jsonResponse({
         ok: true,
         data: [
-          { id: "p-1", enabled: true, disableable: true },
-          { id: "p-2", enabled: false, disableable: true },
+          { id: "p-1", enabled: true, disableable: true, offPeakOnly: false },
+          { id: "p-2", enabled: false, disableable: true, offPeakOnly: true },
         ],
       }),
     );
@@ -75,11 +75,12 @@ describe("ApiClient — request shape", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("/api/producers", expect.objectContaining({ method: "GET" }));
     expect(result).toHaveLength(2);
+    expect(result[1].offPeakOnly).toBe(true);
   });
 
   it("patches a producer with a JSON body", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
-      jsonResponse({ ok: true, data: { id: "p-1", enabled: false, disableable: true } }),
+      jsonResponse({ ok: true, data: { id: "p-1", enabled: false, disableable: true, offPeakOnly: false } }),
     );
     vi.stubGlobal("fetch", fetchMock);
 
@@ -92,7 +93,7 @@ describe("ApiClient — request shape", () => {
       body: JSON.stringify({ enabled: false }),
     });
     expect((init as RequestInit).headers).toMatchObject({ "Content-Type": "application/json" });
-    expect(result).toEqual({ id: "p-1", enabled: false, disableable: true });
+    expect(result).toEqual({ id: "p-1", enabled: false, disableable: true, offPeakOnly: false });
   });
 
   it("throws an ApiClientError when a PATCH returns a failure envelope", async () => {
@@ -106,6 +107,52 @@ describe("ApiClient — request shape", () => {
     const client = new ApiClient();
     await expect(client.setProducerEnabled("ghost", false)).rejects.toBeInstanceOf(ApiClientError);
     await expect(client.setConsumerEnabled("ghost", true)).rejects.toBeInstanceOf(ApiClientError);
+  });
+
+  it("setProducerOffPeak PUTs the flag to the producer's off-peak-only endpoint and returns the producer", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ ok: true, data: { id: "p-1", enabled: true, disableable: true, offPeakOnly: true } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new ApiClient();
+    const result = await client.setProducerOffPeak("p-1", true);
+
+    const [path, init] = fetchMock.mock.calls[0];
+    expect(path).toBe("/api/producers/p-1/off-peak-only");
+    expect(init).toMatchObject({ method: "PUT", body: JSON.stringify({ offPeakOnly: true }) });
+    expect((init as RequestInit).headers).toMatchObject({ "Content-Type": "application/json" });
+    expect(result).toEqual({ id: "p-1", enabled: true, disableable: true, offPeakOnly: true });
+  });
+
+  it("setProducerOffPeak encodes the producer id and sends false as it is", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ ok: true, data: { id: "spec pool", enabled: true, disableable: true, offPeakOnly: false } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new ApiClient();
+    await client.setProducerOffPeak("spec pool", false);
+
+    const [path, init] = fetchMock.mock.calls[0];
+    expect(path).toBe("/api/producers/spec%20pool/off-peak-only");
+    expect(init).toMatchObject({ method: "PUT", body: JSON.stringify({ offPeakOnly: false }) });
+  });
+
+  it("setProducerOffPeak throws a typed ApiClientError when the producer cannot be flagged", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        jsonResponse({ ok: false, error: { code: "FORBIDDEN", message: "Producer web-ui is not disableable" } }, 403),
+      ),
+    );
+
+    const client = new ApiClient();
+    await expect(client.setProducerOffPeak("web-ui", true)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      message: "Producer web-ui is not disableable",
+    });
+    await expect(client.setProducerOffPeak("web-ui", true)).rejects.toBeInstanceOf(ApiClientError);
   });
 });
 
@@ -434,7 +481,7 @@ describe("ApiClient — UNAUTHORIZED retry path", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse({ ok: false, error: { code: "UNAUTHORIZED", message: "expired" } }))
-      .mockResolvedValueOnce(jsonResponse({ ok: true, data: [{ id: "p-1", enabled: true, disableable: true }] }));
+      .mockResolvedValueOnce(jsonResponse({ ok: true, data: [{ id: "p-1", enabled: true, disableable: true, offPeakOnly: false }] }));
     globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
 
     const client = new ApiClient();

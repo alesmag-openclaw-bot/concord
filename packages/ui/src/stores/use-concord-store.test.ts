@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 import { useConcordStore } from "./use-concord-store";
-import type { StreamFrame, RunActivityFrame } from "../infra/types";
+import type { ProducerDto, StreamFrame, RunActivityFrame } from "../infra/types";
 
 describe("useConcordStore", () => {
   beforeEach(() => {
@@ -46,6 +46,10 @@ describe("useConcordStore — producers", () => {
     vi.restoreAllMocks();
   });
 
+  function producer(id: string, overrides: Partial<ProducerDto> = {}): ProducerDto {
+    return { id, enabled: true, disableable: true, offPeakOnly: false, ...overrides };
+  }
+
   it("populates the producers ref on loadProducers", async () => {
     vi.stubGlobal(
       "fetch",
@@ -53,7 +57,7 @@ describe("useConcordStore — producers", () => {
         json: () =>
           Promise.resolve({
             ok: true,
-            data: [{ id: "p-1", enabled: true, disableable: true }],
+            data: [producer("p-1"), producer("p-2", { offPeakOnly: true })],
           }),
       }),
     );
@@ -61,17 +65,17 @@ describe("useConcordStore — producers", () => {
     const store = useConcordStore();
     await store.loadProducers();
 
-    expect(store.producers).toEqual([{ id: "p-1", enabled: true, disableable: true }]);
+    expect(store.producers).toEqual([producer("p-1"), producer("p-2", { offPeakOnly: true })]);
   });
 
   it("optimistically updates the matching producer on setProducerEnabled", async () => {
     const store = useConcordStore();
-    store.producers = [{ id: "p-1", enabled: true, disableable: true }];
+    store.producers = [producer("p-1")];
 
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue({
-        json: () => Promise.resolve({ ok: true, data: { id: "p-1", enabled: false, disableable: true } }),
+        json: () => Promise.resolve({ ok: true, data: producer("p-1", { enabled: false }) }),
       }),
     );
 
@@ -82,7 +86,7 @@ describe("useConcordStore — producers", () => {
 
   it("rolls the producer back to its previous value on client failure", async () => {
     const store = useConcordStore();
-    store.producers = [{ id: "p-1", enabled: true, disableable: true }];
+    store.producers = [producer("p-1")];
 
     vi.stubGlobal(
       "fetch",
@@ -99,6 +103,69 @@ describe("useConcordStore — producers", () => {
 
     expect(store.producers[0].enabled).toBe(true);
     expect(store.error).toBe("boom");
+  });
+
+  it("setProducerOffPeak shows the new value before the request settles and PUTs the flag for that producer", async () => {
+    let resolveResponse!: (value: unknown) => void;
+    const fetchMock = vi.fn().mockReturnValue(
+      new Promise((resolve) => {
+        resolveResponse = resolve;
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const store = useConcordStore();
+    store.producers = [producer("p-1"), producer("p-2", { offPeakOnly: true })];
+
+    const pending = store.setProducerOffPeak("p-1", true);
+    // Optimistic: the list already shows the new value while the request is in flight.
+    expect(store.producers).toEqual([producer("p-1", { offPeakOnly: true }), producer("p-2", { offPeakOnly: true })]);
+
+    const [path, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(path).toBe("/api/producers/p-1/off-peak-only");
+    expect(init).toMatchObject({ method: "PUT", body: JSON.stringify({ offPeakOnly: true }) });
+
+    resolveResponse({ json: () => Promise.resolve({ ok: true, data: producer("p-1", { offPeakOnly: true }) }) });
+    await pending;
+
+    expect(store.producers[0].offPeakOnly).toBe(true);
+    // The enabled flag is not the one that was toggled.
+    expect(store.producers[0].enabled).toBe(true);
+    expect(store.error).toBeNull();
+  });
+
+  it("setProducerOffPeak rolls the producer back to its previous value on client failure", async () => {
+    const store = useConcordStore();
+    store.producers = [producer("p-1", { offPeakOnly: true }), producer("p-2")];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        json: () =>
+          Promise.resolve({
+            ok: false,
+            error: { code: "FORBIDDEN", message: "boom" },
+          }),
+      }),
+    );
+
+    await store.setProducerOffPeak("p-1", false);
+
+    expect(store.producers).toEqual([producer("p-1", { offPeakOnly: true }), producer("p-2")]);
+    expect(store.error).toBe("boom");
+  });
+
+  it("setProducerOffPeak leaves the list untouched and sends nothing for an unknown producer id", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const store = useConcordStore();
+    store.producers = [producer("p-1")];
+
+    await store.setProducerOffPeak("ghost", true);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(store.producers).toEqual([producer("p-1")]);
   });
 });
 

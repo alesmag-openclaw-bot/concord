@@ -51,7 +51,12 @@ class StubClient implements GitHubClient {
   public async listOpenIssues(): Promise<readonly never[]> {
     return [];
   }
+  public async listIssueComments(): Promise<readonly never[]> {
+    return [];
+  }
   public async createIssueComment(): Promise<void> {}
+  public async addLabels(): Promise<void> {}
+  public async removeLabel(): Promise<void> {}
   public async createReview(): Promise<void> {}
   public async findPullRequestByHead(): Promise<PullRequest | null> {
     return null;

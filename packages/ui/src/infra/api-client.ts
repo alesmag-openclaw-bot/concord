@@ -84,6 +84,10 @@ export class ApiClient {
     return this.request<ProducerDto>("PATCH", `/producers/${encodeURIComponent(id)}`, { enabled });
   }
 
+  public async setProducerOffPeak(id: string, offPeakOnly: boolean): Promise<ProducerDto> {
+    return this.request<ProducerDto>("PUT", `/producers/${encodeURIComponent(id)}/off-peak-only`, { offPeakOnly });
+  }
+
   public async setConsumerEnabled(id: string, enabled: boolean): Promise<ConsumerDto> {
     return this.request<ConsumerDto>("PATCH", `/consumers/${encodeURIComponent(id)}`, { enabled });
   }

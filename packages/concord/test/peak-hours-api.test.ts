@@ -82,6 +82,7 @@ function bootServer(): { readonly server: HttpApiServer; readonly peakHoursRepos
     null,
     null,
     null,
+    null,
     getPeakHours,
     setPeakHours,
     setConsumerWaitForOffPeak,
