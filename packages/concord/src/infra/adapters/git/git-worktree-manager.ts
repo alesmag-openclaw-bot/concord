@@ -204,16 +204,39 @@ export class GitWorktreeManager implements WorktreeManager {
     if (await this.pathExists(worktreePath)) {
       return worktreePath;
     }
-    // When the branch was already pushed, continue from that remote work; otherwise start a
-    // fresh branch off the base.
-    const branchOnRemote = await this.remoteBranchExists(local, newBranch, opts);
-    const startBranch = branchOnRemote ? newBranch : baseBranch;
-    await this.fetch(local, startBranch, opts);
-    // `-B` creates the branch when absent or force-resets it to the start point when it already
-    // exists. This makes the operation idempotent across restarts: a stale local branch left
-    // behind by a previous failed run (which never pushed it) is reset to the intended start
+    // When the branch was already pushed, continue from that remote work.
+    if (await this.remoteBranchExists(local, newBranch, opts)) {
+      await this.fetch(local, newBranch, opts);
+      await this.runner.run(local, ["worktree", "add", "-B", newBranch, worktreePath, `origin/${newBranch}`], opts);
+      return worktreePath;
+    }
+    await this.fetch(local, baseBranch, opts);
+    // Not on the remote, but a local branch of this name carries commits the
+    // base does not have: an earlier attempt on this branch (one dedicated to
+    // a spec is reused by every request for it) that was cut off before it
+    // could push and has since lost its worktree. Resume it where it stopped.
+    // Resetting it to the base — right for a branch that holds nothing of its
+    // own — would silently discard that work.
+    if (await this.localBranchCarriesWork(local, newBranch, baseBranch, opts)) {
+      // git forbids the same branch in two worktrees; reuse the one that
+      // already has it checked out, when its directory still exists.
+      const holding = await this.findWorktreeForBranch(local, newBranch, opts);
+      if (holding !== null) {
+        if (await this.pathExists(holding)) {
+          return holding;
+        }
+        await this.runner.run(local, ["worktree", "prune"], opts);
+      }
+      await this.runner.run(local, ["worktree", "add", worktreePath, newBranch], opts);
+      return worktreePath;
+    }
+    // Nothing to resume: start fresh off the base. `-B` creates the branch
+    // when absent or force-resets it to the start point when it already
+    // exists. This makes the operation idempotent across restarts: a stale
+    // local branch left behind by a previous failed run (which never pushed
+    // it, nor committed anything of its own) is reset to the intended start
     // point instead of failing with "a branch named ... already exists".
-    await this.runner.run(local, ["worktree", "add", "-B", newBranch, worktreePath, `origin/${startBranch}`], opts);
+    await this.runner.run(local, ["worktree", "add", "-B", newBranch, worktreePath, `origin/${baseBranch}`], opts);
     return worktreePath;
   }
 
@@ -434,6 +457,32 @@ export class GitWorktreeManager implements WorktreeManager {
       options.signal,
       this.retryDeps,
     );
+  }
+
+  /**
+   * Whether the local {@link branch} has commits that {@link baseBranch} does
+   * not. `--cherry-pick` leaves out commits whose patch is already on the base
+   * — an earlier attempt whose pull request was squash-merged, or whose branch
+   * was merged and then deleted on the remote — so only work the base genuinely
+   * lacks counts as something to resume. A branch that does not exist locally,
+   * or whose base cannot be resolved, carries nothing.
+   */
+  private async localBranchCarriesWork(
+    cwd: string,
+    branch: string,
+    baseBranch: string,
+    options: WorktreeOperationOptions,
+  ): Promise<boolean> {
+    try {
+      const count = await this.runner.capture(
+        cwd,
+        ["rev-list", "--count", "--cherry-pick", "--right-only", `origin/${baseBranch}...${branch}`],
+        options,
+      );
+      return Number(count.trim()) > 0;
+    } catch {
+      return false;
+    }
   }
 
   private async remoteBranchExists(cwd: string, branch: string, options: WorktreeOperationOptions): Promise<boolean> {

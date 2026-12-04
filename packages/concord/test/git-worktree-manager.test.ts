@@ -201,6 +201,74 @@ describe("GitWorktreeManager", () => {
     expect(checkedOutSha).toBe(priorSha);
   });
 
+  it("ensureForNewBranch resumes a local branch that carries unpushed work when its worktree is gone", async () => {
+    // A branch dedicated to one spec is reused by every request for it. An
+    // earlier attempt on it committed, was cut off before it could push, and
+    // its held worktree was later reclaimed: the next request must find the
+    // work where it was left instead of resetting the branch to the base.
+    const branch = "concord/spec-implement/1635";
+    const manager = new GitWorktreeManager();
+    const first = await manager.ensureForNewBranch(entry, branch, "main");
+    fs.writeFileSync(path.join(first, "earlier-attempt.txt"), "unpushed work\n");
+    git(first, "config", "user.email", "test@concord.dev");
+    git(first, "config", "user.name", "Test");
+    git(first, "add", ".");
+    git(first, "commit", "-m", "earlier attempt");
+    const attemptSha = git(first, "rev-parse", "HEAD");
+    git(primaryDir, "worktree", "remove", "--force", first);
+
+    const second = await manager.ensureForNewBranch(entry, branch, "main");
+    expect(second).toBe(path.join(worktreesDir, branch));
+    expect(git(second, "rev-parse", "HEAD")).toBe(attemptSha);
+    expect(fs.existsSync(path.join(second, "earlier-attempt.txt"))).toBe(true);
+  });
+
+  it("ensureForNewBranch starts from the base when the local branch's only commits are already in the base", async () => {
+    // The earlier attempt's work reached main by another route — its pull
+    // request was squash-merged, or its branch was merged and deleted on the
+    // remote — so its commits are patch-equivalent to commits on main and
+    // there is nothing of its own left to resume.
+    const branch = "concord/spec-implement/landed";
+    const manager = new GitWorktreeManager();
+    const first = await manager.ensureForNewBranch(entry, branch, "main");
+    fs.writeFileSync(path.join(first, "landed.txt"), "landed work\n");
+    git(first, "config", "user.email", "test@concord.dev");
+    git(first, "config", "user.name", "Test");
+    git(first, "add", ".");
+    git(first, "commit", "-m", "landed work");
+    const workSha = git(first, "rev-parse", "HEAD");
+    git(primaryDir, "worktree", "remove", "--force", first);
+    // the same change reaches main through a commit of its own
+    git(primaryDir, "cherry-pick", workSha);
+    git(primaryDir, "push", "origin", "main");
+
+    const baseSha = git(primaryDir, "rev-parse", "origin/main");
+    const second = await manager.ensureForNewBranch(entry, branch, "main");
+    expect(git(second, "rev-parse", "HEAD")).toBe(baseSha);
+  });
+
+  it("ensureForNewBranch reuses the worktree that already has a resumable local branch checked out", async () => {
+    // The branch carries unpushed work and is checked out in a worktree at
+    // another path (one held under an earlier naming scheme). git forbids
+    // the same branch in two worktrees, so the manager reuses that worktree
+    // rather than failing with "already used by worktree".
+    const branch = "concord/spec-implement/held-elsewhere";
+    const manager = new GitWorktreeManager();
+    const first = await manager.ensureForNewBranch(entry, branch, "main");
+    fs.writeFileSync(path.join(first, "held.txt"), "held work\n");
+    git(first, "config", "user.email", "test@concord.dev");
+    git(first, "config", "user.name", "Test");
+    git(first, "add", ".");
+    git(first, "commit", "-m", "held work");
+    const elsewhere = path.join(tempRoot, "held-elsewhere");
+    git(primaryDir, "worktree", "move", first, elsewhere);
+
+    const second = await manager.ensureForNewBranch(entry, branch, "main");
+    expect(second).toBe(elsewhere);
+    expect(fs.existsSync(path.join(elsewhere, "held.txt"))).toBe(true);
+    expect(fs.existsSync(path.join(worktreesDir, branch))).toBe(false);
+  });
+
   it("remove deletes the worktree", async () => {
     ensureBranchOnRemote(primaryDir, "feature/to-remove");
     const manager = new GitWorktreeManager();
