@@ -1,4 +1,3 @@
-import type { Producer } from "../../domain/ports/in/producer";
 import type { EventSink } from "../../domain/ports/in/event-sink";
 import type { Registrable } from "../../domain/ports/in/registrable";
 import type { EventTemplate } from "../../domain/ports/in/event-template";
@@ -27,10 +26,10 @@ import type { InMemoryProducerRegistry } from "../adapters/registry/in-memory-pr
 import type { InMemoryEventTemplateRegistry } from "../adapters/registry/in-memory-event-template-registry";
 import type { Closeable } from "./closeable";
 import type { Startable } from "./startable";
+import type { ProducerScheduler } from "../adapters/scheduling/producer-scheduler";
 import { RegistrationContext } from "./registration-context";
 
 export class App {
-  private readonly producers: Producer[] = [];
   private readonly interruptedRunReconciler: InterruptedRunReconciler;
 
   public constructor(
@@ -53,10 +52,15 @@ export class App {
     public readonly runActivityEmitter: RunActivityEmitter,
     public readonly widgetRegistry: WidgetRegistry,
     private readonly runDispatcher: RunDispatcher,
+    // The single owner of producer start and stop: every producer
+    // registered here is handed to it, and it decides when each one runs.
+    private readonly producerScheduler: ProducerScheduler,
     private readonly closeables: Closeable[] = [],
     private readonly startables: Startable[] = [],
     public readonly pullRequestLifecycleStore: PullRequestLifecycleStore,
-    consumerStateRepository: ConsumerStateRepository,
+    // The instance the dispatcher consults, exposed so a composition can ask
+    // whether a consumer is enabled.
+    public readonly consumerStateRepository: ConsumerStateRepository,
     public readonly worktreeLeases: WorktreeLeases,
     private readonly postProducerStartables: Startable[] = [],
   ) {
@@ -75,7 +79,7 @@ export class App {
     const context = new RegistrationContext(this.idGenerator, this.clock, this.contexts);
     registrable.register(context);
     for (const producer of context.producers) {
-      this.producers.push(producer);
+      this.producerScheduler.add(producer);
       this.producerRegistry.register({ producerId: producer.producerId, disableable: true });
     }
     for (const consumer of context.consumers) {
@@ -99,16 +103,9 @@ export class App {
     // Binding first keeps the API reachable no matter how long a
     // producer-triggered run takes.
     await Promise.allSettled(this.startables.map((service) => service.start()));
-    const producerResults = await Promise.allSettled(
-      this.producers.map((producer) => producer.start(this.eventSink)),
-    );
-    const producerErrors = producerResults
-      .filter((r): r is PromiseRejectedResult => r.status === "rejected");
-    for (const result of producerErrors) {
-      this.logger.error("concord-app", "producer failed to start", {
-        error: result.reason instanceof Error ? result.reason.message : String(result.reason),
-      });
-    }
+    // The producer scheduler starts every producer whose off-peak-only flag
+    // is not set and leaves the flagged ones stopped; it logs a failed start.
+    await this.producerScheduler.startProducers(this.eventSink);
     // Resume work — interrupted-run reconcile and the off-peak drain — only
     // in a fully started app. Both re-drive consumer runs, and a resumed
     // handler can emit through its InlineProducer, which requires the
@@ -119,11 +116,20 @@ export class App {
     // seconds in). The reconciler redispatches on the detached track, so a
     // slow resumed run no longer blocks this call either.
     await this.interruptedRunReconciler.reconcile(orphans);
-    await Promise.allSettled(this.postProducerStartables.map((service) => service.start()));
+    // One after the other, in order: the off-peak drain comes first, and the
+    // producer scheduler last, so flagged producers are engaged only once
+    // the interrupted runs are reconciled and the parked runs drained. A
+    // failing one is left to its own logging, as it was when they started
+    // together.
+    for (const service of this.postProducerStartables) {
+      await service.start().catch(() => undefined);
+    }
   }
 
   public async stop(): Promise<void> {
-    await Promise.allSettled(this.producers.map((producer) => producer.stop()));
+    // The scheduler cancels its boundary timer and stops every engaged
+    // producer before any resource a producer still uses is closed.
+    await this.producerScheduler.close();
     await Promise.allSettled(this.closeables.map((resource) => resource.close()));
   }
 

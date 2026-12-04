@@ -18,6 +18,8 @@ const SYSTEM_TIMER: SchedulerTimer = {
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
+export { SYSTEM_TIMER };
+
 const DEFAULT_LIST_LIMIT = 1000;
 
 export class OffPeakScheduler implements Startable, Closeable, EventLifecycleObserver {
@@ -59,6 +61,8 @@ export class OffPeakScheduler implements Startable, Closeable, EventLifecycleObs
   public runStateChanged(): void {}
 
   public pausedChanged(): void {}
+
+  public producerStateChanged(): void {}
 
   public async peakHoursChanged(peakHours: PeakHours | null): Promise<void> {
     if (!this.started) {

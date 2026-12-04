@@ -47,6 +47,7 @@ import { ResolveEventTemplateFieldOptionsInteractor } from "../../domain/interac
 import { QueryLogsInteractor } from "../../domain/interactors/query-logs-interactor";
 import { ConsumerDescriptorBuilder } from "../../domain/interactors/consumer-descriptor-builder";
 import { SetProducerEnabledInteractor } from "../../domain/interactors/set-producer-enabled-interactor";
+import { SetProducerOffPeakInteractor } from "../../domain/interactors/set-producer-off-peak-interactor";
 import { SetConsumerEnabledInteractor } from "../../domain/interactors/set-consumer-enabled-interactor";
 import { SetConsumerConfigInteractor } from "../../domain/interactors/set-consumer-config-interactor";
 import { SetConsumerSecretsInteractor } from "../../domain/interactors/set-consumer-secrets-interactor";
@@ -107,6 +108,7 @@ import { ConfigRunTimeoutResolver, DEFAULT_RUN_TIMEOUT_MS } from "../adapters/co
 import { RepositoryConsumerSecretResolver } from "../adapters/config/repository-consumer-secret-resolver";
 import { IntlPeakSchedule } from "../adapters/scheduling/intl-peak-schedule";
 import { OffPeakScheduler } from "../adapters/scheduling/off-peak-scheduler";
+import { ProducerScheduler } from "../adapters/scheduling/producer-scheduler";
 import {
   Argon2PasswordSecretDeriver,
   TEST_ARGON2ID_PARAMETERS,
@@ -238,6 +240,20 @@ export function MakeApp(config: AppConfig = {}): App {
   );
   observer.add(offPeakScheduler);
 
+  // Owns when producers run: it starts the always-on ones at boot and
+  // engages the off-peak-only ones only while they are enabled, the app is
+  // unpaused and the instant is off-peak. It is added to the observer for
+  // the pause, peak-hours and producer-state notifications it reacts to.
+  const producerScheduler = new ProducerScheduler(
+    persistence.producerStateRepository,
+    persistence.pauseStateRepository,
+    persistence.peakHoursRepository,
+    peakSchedule,
+    clock,
+    logger,
+  );
+  observer.add(producerScheduler);
+
   let broadcaster: StreamBroadcaster | null = null;
   if (config.api !== undefined) {
     broadcaster = new StreamBroadcaster();
@@ -306,9 +322,12 @@ export function MakeApp(config: AppConfig = {}): App {
 
   // The off-peak drain re-drives parked consumer runs, whose handlers can emit
   // through their InlineProducers — so it must start only AFTER the producer
-  // start phase (see App.start). Kept out of `startables` for that reason;
-  // closed with everything else.
-  const postProducerStartables: Startable[] = [offPeakScheduler];
+  // start phase (see App.start). The producer scheduler is the last of them:
+  // it engages the off-peak-only producers once the interrupted runs are
+  // reconciled and the parked runs drained. Kept out of `startables` for
+  // those reasons; the scheduler is closed by App.stop() itself, before the
+  // closeables.
+  const postProducerStartables: Startable[] = [offPeakScheduler, producerScheduler];
   closeables.push(offPeakScheduler);
   if (config.api !== undefined) {
     const auth = defaultAuthConfig(config.auth);
@@ -316,7 +335,8 @@ export function MakeApp(config: AppConfig = {}): App {
     const descriptorBuilder = new ConsumerDescriptorBuilder(registry, persistence.consumerStateRepository, configResolver, secretResolver);
     const listProducers = new ListProducersInteractor(producerRegistry, persistence.producerStateRepository);
     const listConsumers = new ListConsumersInteractor(registry, descriptorBuilder);
-    const setProducerEnabled = new SetProducerEnabledInteractor(producerRegistry, persistence.producerStateRepository);
+    const setProducerEnabled = new SetProducerEnabledInteractor(producerRegistry, persistence.producerStateRepository, observer);
+    const setProducerOffPeak = new SetProducerOffPeakInteractor(producerRegistry, persistence.producerStateRepository, observer);
     const setConsumerEnabled = new SetConsumerEnabledInteractor(registry, persistence.consumerStateRepository);
     const setConsumerConfig = new SetConsumerConfigInteractor(registry, persistence.consumerConfigRepository, descriptorBuilder);
     const setConsumerSecrets = new SetConsumerSecretsInteractor(registry, persistence.consumerConfigRepository, descriptorBuilder);
@@ -388,6 +408,7 @@ export function MakeApp(config: AppConfig = {}): App {
       listProducers,
       listConsumers,
       setProducerEnabled,
+      setProducerOffPeak,
       setConsumerEnabled,
       createContext,
       updateContext,
@@ -424,7 +445,7 @@ export function MakeApp(config: AppConfig = {}): App {
 
   const runActivityEmitter: RunActivityEmitter = broadcaster ?? new NoOpRunActivityEmitter();
 
-  return new App(eventSink, registry, producerRegistry, eventTemplateRegistry, idGenerator, clock, contexts, configResolver, secretResolver, persistence.runRepository, observer, logger, requestRunInput, recordRunUpdate, submitRunInput, persistence.formRepository, runActivityEmitter, widgetRegistry, runDispatcher, closeables, startables, persistence.pullRequestLifecycleStore, persistence.consumerStateRepository, worktreeLeases, postProducerStartables);
+  return new App(eventSink, registry, producerRegistry, eventTemplateRegistry, idGenerator, clock, contexts, configResolver, secretResolver, persistence.runRepository, observer, logger, requestRunInput, recordRunUpdate, submitRunInput, persistence.formRepository, runActivityEmitter, widgetRegistry, runDispatcher, producerScheduler, closeables, startables, persistence.pullRequestLifecycleStore, persistence.consumerStateRepository, worktreeLeases, postProducerStartables);
 }
 
 function resolvePersistence(config: AppConfig, closeables: Closeable[]): Persistence {

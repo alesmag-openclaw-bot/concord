@@ -76,6 +76,81 @@ describe("IntlPeakSchedule.nextOffPeakBoundary", () => {
   });
 });
 
+describe("IntlPeakSchedule.nextPeakBoundary", () => {
+  const schedule = new IntlPeakSchedule();
+
+  it("returns null when peak hours are null", () => {
+    expect(schedule.nextPeakBoundary(null, new Date())).toBeNull();
+  });
+
+  it("returns null when start equals end", () => {
+    const peak: PeakHours = { start: "09:00", end: "09:00", timezone: ZURICH };
+    expect(schedule.nextPeakBoundary(peak, new Date())).toBeNull();
+  });
+
+  it("returns the following day's start from inside peak", () => {
+    const peak: PeakHours = { start: "09:00", end: "17:00", timezone: ZURICH };
+    // 10:30 local, inside the window: today's start has passed.
+    const boundary = schedule.nextPeakBoundary(peak, new Date("2026-07-05T08:30:00Z"));
+    expect(boundary?.toISOString()).toBe("2026-07-06T07:00:00.000Z");
+  });
+
+  it("returns today's start from off-peak while it is still ahead", () => {
+    const peak: PeakHours = { start: "09:00", end: "17:00", timezone: ZURICH };
+    // 08:30 local, before the window.
+    const boundary = schedule.nextPeakBoundary(peak, new Date("2026-07-05T06:30:00Z"));
+    expect(boundary?.toISOString()).toBe("2026-07-05T07:00:00.000Z");
+  });
+
+  it("returns tomorrow's start from off-peak once today's has passed", () => {
+    const peak: PeakHours = { start: "09:00", end: "17:00", timezone: ZURICH };
+    // 17:30 local, after the window.
+    const boundary = schedule.nextPeakBoundary(peak, new Date("2026-07-05T15:30:00Z"));
+    expect(boundary?.toISOString()).toBe("2026-07-06T07:00:00.000Z");
+  });
+
+  it("returns today's start from off-peak before an overnight window opens", () => {
+    const peak: PeakHours = { start: "22:00", end: "06:00", timezone: ZURICH };
+    // 19:00 local.
+    const boundary = schedule.nextPeakBoundary(peak, new Date("2026-07-05T17:00:00Z"));
+    expect(boundary?.toISOString()).toBe("2026-07-05T20:00:00.000Z");
+  });
+
+  it("returns the following day's start from inside an overnight window before midnight", () => {
+    const peak: PeakHours = { start: "22:00", end: "06:00", timezone: ZURICH };
+    // 23:00 local: today's 22:00 has passed.
+    const boundary = schedule.nextPeakBoundary(peak, new Date("2026-07-05T21:00:00Z"));
+    expect(boundary?.toISOString()).toBe("2026-07-06T20:00:00.000Z");
+  });
+
+  it("returns the same evening's start from inside an overnight window after midnight", () => {
+    const peak: PeakHours = { start: "22:00", end: "06:00", timezone: ZURICH };
+    // 05:00 local on July 6: the window opened yesterday at 22:00 and the
+    // next start is today's, still ahead.
+    const boundary = schedule.nextPeakBoundary(peak, new Date("2026-07-06T03:00:00Z"));
+    expect(boundary?.toISOString()).toBe("2026-07-06T20:00:00.000Z");
+    // 09:00 local on July 6, off-peak again: the same start.
+    const afterWindow = schedule.nextPeakBoundary(peak, new Date("2026-07-06T07:00:00Z"));
+    expect(afterWindow?.toISOString()).toBe("2026-07-06T20:00:00.000Z");
+  });
+
+  it("lands on the local start across a daylight-saving transition", () => {
+    const peak: PeakHours = { start: "09:00", end: "17:00", timezone: ZURICH };
+    // Zurich springs forward on 2026-03-29 (UTC+1 before, UTC+2 after). The
+    // day before the switch, the next start is the 29th, 09:00 at UTC+2.
+    const beforeSwitch = schedule.nextPeakBoundary(peak, new Date("2026-03-28T10:00:00Z"));
+    expect(beforeSwitch?.toISOString()).toBe("2026-03-29T07:00:00.000Z");
+    // Two days after the switch, the next start is the 31st at UTC+2.
+    const afterSwitch = schedule.nextPeakBoundary(peak, new Date("2026-03-30T10:00:00Z"));
+    expect(afterSwitch?.toISOString()).toBe("2026-03-31T07:00:00.000Z");
+    // Zurich falls back on 2026-10-25 (UTC+2 before, UTC+1 after, from
+    // 03:00 local). The day before, the next start is the 25th, 09:00 —
+    // after the switch, so at UTC+1.
+    const beforeFallBack = schedule.nextPeakBoundary(peak, new Date("2026-10-24T10:00:00Z"));
+    expect(beforeFallBack?.toISOString()).toBe("2026-10-25T08:00:00.000Z");
+  });
+});
+
 describe("IntlPeakSchedule daylight-saving handling", () => {
   it("computes the boundary correctly around the spring-forward transition", () => {
     const schedule = new IntlPeakSchedule();
@@ -121,7 +196,7 @@ function buildDispatcher(opts: {
     new InMemoryRunAbortRegistry(),
     new FixedClock(opts.now),
     peakHoursRepository,
-    { isPeakAt: () => opts.peak, nextOffPeakBoundary: () => null },
+    { isPeakAt: () => opts.peak, nextOffPeakBoundary: () => null, nextPeakBoundary: () => null },
     consumerStateRepository,
     consumerRegistry,
     new FixedRunTimeoutResolver(DEFAULT_RUN_TIMEOUT_MS),

@@ -75,6 +75,10 @@ export class StreamBroadcaster implements EventLifecycleObserver, RunActivityEmi
     });
   }
 
+  // No stream frame is added: the page that changed a producer's flag
+  // already holds the answer.
+  public producerStateChanged(_producerId: string): void {}
+
   public sendError(error: ApiErrorBody): void {
     this.broadcast<{ type: string; data: ApiErrorBody }>({
       type: "error",

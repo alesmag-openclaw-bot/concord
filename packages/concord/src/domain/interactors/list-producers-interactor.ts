@@ -14,10 +14,12 @@ export class ListProducersInteractor implements ListProducers {
     return Promise.all(
       descriptors.map(async (descriptor) => {
         const enabled = await this.stateRepository.get(descriptor.producerId);
+        const offPeakOnly = await this.stateRepository.getOffPeakOnly(descriptor.producerId);
         return {
           producerId: descriptor.producerId,
           enabled,
           disableable: descriptor.disableable,
+          offPeakOnly,
         };
       }),
     );

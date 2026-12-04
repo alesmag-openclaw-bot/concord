@@ -380,6 +380,7 @@ export class FakePeakSchedule implements PeakSchedule {
   public constructor(
     private readonly peak: boolean,
     private readonly boundary: Date | null = null,
+    private readonly peakBoundary: Date | null = null,
   ) {}
 
   public isPeakAt(peakHours: PeakHours | null): boolean {
@@ -391,6 +392,10 @@ export class FakePeakSchedule implements PeakSchedule {
 
   public nextOffPeakBoundary(): Date | null {
     return this.boundary;
+  }
+
+  public nextPeakBoundary(): Date | null {
+    return this.peakBoundary;
   }
 }
 
