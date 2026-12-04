@@ -239,7 +239,7 @@ describe("dispatch under enable/disable toggles", () => {
     const listConsumers = new ListConsumersInteractor(consumerRegistry, descriptorBuilder);
 
     const producers = await listProducers.list();
-    expect(producers).toEqual([{ producerId: "p-1", enabled: true, disableable: true }]);
+    expect(producers).toEqual([{ producerId: "p-1", enabled: true, disableable: true, offPeakOnly: false }]);
 
     const consumers = await listConsumers.list();
     expect(consumers).toEqual([{ consumerId: "c-1", enabled: true, waitForOffPeak: false, configParameters: [], configValues: {}, secretParameters: [], secretNames: [] }]);
