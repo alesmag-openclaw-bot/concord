@@ -2,6 +2,10 @@ export interface ProducerDescriptor {
   readonly producerId: string;
   readonly enabled: boolean;
   readonly disableable: boolean;
+  /** Set when the producer runs only while it is off-peak, the app is not
+   * paused and the producer is enabled; cleared when it runs from boot to
+   * shutdown. */
+  readonly offPeakOnly: boolean;
 }
 
 export interface ConsumerConfigParameter {

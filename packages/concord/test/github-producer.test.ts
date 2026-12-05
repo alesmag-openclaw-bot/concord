@@ -13,7 +13,7 @@ import type { Event } from "../src/domain/entities/event";
 
 import { GithubPrProducer } from "../src/infra/adapters/producers/github/github-producer";
 import { noopLogger } from "../src/domain/ports/out/logger";
-import type { GitHubClient, RepoRef, ReviewEvent } from "../src/infra/adapters/producers/github/github-client";
+import type { GitHubClient, IssueComment, RepoRef, ReviewEvent } from "../src/infra/adapters/producers/github/github-client";
 import type { GithubIssue } from "../src/infra/adapters/producers/github/github-issue";
 import { CheckRun } from "../src/infra/adapters/producers/github/check-run";
 import { CheckSuite } from "../src/infra/adapters/producers/github/check-suite";
@@ -108,6 +108,14 @@ class FakeGitHubClient implements GitHubClient {
   public async createIssueComment(ref: RepoRef, number: number, body: string): Promise<void> {
     this.comments.push({ ref, number, body });
   }
+
+  public async listIssueComments(): Promise<readonly IssueComment[]> {
+    return [];
+  }
+
+  public async addLabels(): Promise<void> {}
+
+  public async removeLabel(): Promise<void> {}
 
   public async createReview(_ref: RepoRef, _number: number, _event: ReviewEvent, _body: string): Promise<void> {}
 

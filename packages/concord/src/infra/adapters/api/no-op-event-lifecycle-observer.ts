@@ -11,4 +11,6 @@ export class NoOpEventLifecycleObserver implements EventLifecycleObserver {
   public pausedChanged(): void {}
 
   public peakHoursChanged(_peakHours: PeakHours | null): void {}
+
+  public producerStateChanged(_producerId: string): void {}
 }

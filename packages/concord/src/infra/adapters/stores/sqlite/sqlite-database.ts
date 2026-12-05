@@ -26,7 +26,8 @@ const SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS producer_states (
     version TEXT NOT NULL,
     id TEXT PRIMARY KEY,
-    enabled INTEGER NOT NULL
+    enabled INTEGER NOT NULL,
+    off_peak_only INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS consumer_states (
@@ -147,6 +148,7 @@ export class SqliteDatabase implements Closeable {
     this.migrateRunsTimestamps();
     this.migrateContextsSecrets();
     this.migrateConsumerStatesWaitForOffPeak();
+    this.migrateProducerStatesOffPeakOnly();
     this.migrateConsumerConfigsSecrets();
     this.migrateLogsCorrelationFields();
   }
@@ -224,6 +226,14 @@ export class SqliteDatabase implements Closeable {
     const hasWaitForOffPeak = columns.some((column) => column.name === "wait_for_off_peak");
     if (!hasWaitForOffPeak) {
       this.db.exec("ALTER TABLE consumer_states ADD COLUMN wait_for_off_peak INTEGER NOT NULL DEFAULT 0");
+    }
+  }
+
+  private migrateProducerStatesOffPeakOnly(): void {
+    const columns = this.db.prepare("PRAGMA table_info(producer_states)").all() as TableColumn[];
+    const hasOffPeakOnly = columns.some((column) => column.name === "off_peak_only");
+    if (!hasOffPeakOnly) {
+      this.db.exec("ALTER TABLE producer_states ADD COLUMN off_peak_only INTEGER NOT NULL DEFAULT 0");
     }
   }
 

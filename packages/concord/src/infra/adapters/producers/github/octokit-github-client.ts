@@ -126,6 +126,39 @@ export class OctokitGitHubClient implements GitHubClient {
     );
   }
 
+  public async addLabels(ref: RepoRef, number: number, labels: readonly string[]): Promise<void> {
+    await this.send(() =>
+      this.octokit.rest.issues.addLabels({
+        owner: ref.owner,
+        repo: ref.repo,
+        issue_number: number,
+        labels: [...labels],
+      }),
+    );
+  }
+
+  public async removeLabel(ref: RepoRef, number: number, label: string): Promise<void> {
+    try {
+      await this.send(() =>
+        this.octokit.rest.issues.removeLabel({
+          owner: ref.owner,
+          repo: ref.repo,
+          issue_number: number,
+          name: label,
+        }),
+      );
+    } catch (cause) {
+      // GitHub answers 404 when the label is not on the issue: the state the
+      // caller asked for already holds, so the removal is idempotent. The
+      // retry wrapper never retries a 404, so this is the single answer.
+      // Every other failure is surfaced.
+      if (isNotFound(cause)) {
+        return;
+      }
+      throw cause;
+    }
+  }
+
   public async createReview(ref: RepoRef, number: number, event: ReviewEvent, body: string): Promise<void> {
     await this.send(() =>
       this.octokit.rest.pulls.createReview({
@@ -192,6 +225,15 @@ export class OctokitGitHubClient implements GitHubClient {
       headRef,
     );
   }
+}
+
+/** Whether a failed GitHub request was answered with 404 Not Found; Octokit's
+ * request error carries the HTTP status on `status`. */
+function isNotFound(cause: unknown): boolean {
+  if (cause === null || typeof cause !== "object") {
+    return false;
+  }
+  return (cause as { status?: unknown }).status === 404;
 }
 
 interface OctokitPullRequest {

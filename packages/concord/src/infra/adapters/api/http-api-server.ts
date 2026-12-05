@@ -8,6 +8,7 @@ import type { RunRepository } from "../../../domain/ports/out/run-repository";
 import type { ListProducers } from "../../../domain/ports/in/list-producers";
 import type { ListConsumers } from "../../../domain/ports/in/list-consumers";
 import type { SetProducerEnabled } from "../../../domain/ports/in/set-producer-enabled";
+import type { SetProducerOffPeak } from "../../../domain/ports/in/set-producer-off-peak";
 import type { SetConsumerEnabled } from "../../../domain/ports/in/set-consumer-enabled";
 import type { CreateContext } from "../../../domain/ports/in/create-context";
 import type { UpdateContext } from "../../../domain/ports/in/update-context";
@@ -184,6 +185,7 @@ export class HttpApiServer implements Startable, Closeable {
     private readonly listProducers: ListProducers | null = null,
     private readonly listConsumers: ListConsumers | null = null,
     private readonly setProducerEnabled: SetProducerEnabled | null = null,
+    private readonly setProducerOffPeak: SetProducerOffPeak | null = null,
     private readonly setConsumerEnabled: SetConsumerEnabled | null = null,
     private readonly createContext: CreateContext | null = null,
     private readonly updateContext: UpdateContext | null = null,
@@ -340,6 +342,15 @@ export class HttpApiServer implements Startable, Closeable {
     }
     if (method === "PATCH" && segments.length === 3 && segments[1] === "producers") {
       await this.handlePatchProducer(res, req, segments[2]);
+      return;
+    }
+    if (
+      method === "PUT" &&
+      segments.length === 4 &&
+      segments[1] === "producers" &&
+      segments[3] === "off-peak-only"
+    ) {
+      await this.handleSetProducerOffPeak(res, req, decodeURIComponent(segments[2]));
       return;
     }
     if (method === "PATCH" && segments.length === 3 && segments[1] === "consumers") {
@@ -1010,6 +1021,28 @@ export class HttpApiServer implements Startable, Closeable {
     }
   }
 
+  private async handleSetProducerOffPeak(
+    res: http.ServerResponse,
+    req: http.IncomingMessage,
+    id: string,
+  ): Promise<void> {
+    if (this.setProducerOffPeak === null) {
+      this.writeError(res, 404, ERROR_NOT_FOUND, `No handler for PUT /api/producers/${id}/off-peak-only`);
+      return;
+    }
+    const parsed = this.parseOffPeakOnlyBody(await this.readJsonBody(req));
+    if ("error" in parsed) {
+      this.writeError(res, 400, ERROR_BAD_REQUEST, parsed.error);
+      return;
+    }
+    try {
+      const descriptor = await this.setProducerOffPeak.set(id, parsed.offPeakOnly);
+      this.writeSuccess(res, 200, toProducerDto(descriptor));
+    } catch (cause) {
+      this.writeDomainError(res, cause);
+    }
+  }
+
   private async handleListContexts(res: http.ServerResponse, params: URLSearchParams): Promise<void> {
     if (this.listContexts === null) {
       this.writeError(res, 404, ERROR_NOT_FOUND, "No handler for GET /api/contexts");
@@ -1438,6 +1471,21 @@ export class HttpApiServer implements Startable, Closeable {
       return { error: "Request body must contain a boolean 'waitForOffPeak' field" };
     }
     return { waitForOffPeak: obj.waitForOffPeak };
+  }
+
+  private parseOffPeakOnlyBody(json: JsonBodyResult<unknown>): { readonly offPeakOnly: boolean } | PatchBodyError {
+    if (!json.ok) {
+      return { error: json.error };
+    }
+    const parsed = json.value;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "Request body must be a JSON object with a boolean 'offPeakOnly' field" };
+    }
+    const obj = parsed as { offPeakOnly?: unknown };
+    if (typeof obj.offPeakOnly !== "boolean") {
+      return { error: "Request body must contain a boolean 'offPeakOnly' field" };
+    }
+    return { offPeakOnly: obj.offPeakOnly };
   }
 
   private parseConsumerConfigBody(json: JsonBodyResult<unknown>): { readonly values: ConsumerConfigValues } | PatchBodyError {

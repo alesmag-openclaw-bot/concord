@@ -25,19 +25,31 @@ export class IntlPeakSchedule implements PeakSchedule {
   }
 
   public nextOffPeakBoundary(peakHours: PeakHours | null, now: Date): Date | null {
-    if (peakHours === null) {
+    if (!isEffectiveWindow(peakHours)) {
       return null;
     }
-    if (peakHours.start === peakHours.end) {
+    return this.nextOccurrence(peakHours, now, parseHHMMToWallClock(peakHours.end));
+  }
+
+  public nextPeakBoundary(peakHours: PeakHours | null, now: Date): Date | null {
+    if (!isEffectiveWindow(peakHours)) {
       return null;
     }
-    const endWall = parseHHMMToWallClock(peakHours.end);
-    const boundaryToday = this.wallClockToInstant(now, peakHours.timezone, endWall);
+    return this.nextOccurrence(peakHours, now, parseHHMMToWallClock(peakHours.start));
+  }
+
+  // The next occurrence of a wall-clock time strictly after `now`, on the
+  // same conversion for both boundaries: today's when that is still ahead,
+  // otherwise tomorrow's. Inside a window that wraps midnight today's start
+  // can lie ahead (03:00 in a 22:00–06:00 window), and it is then the next
+  // time the system passes into peak.
+  private nextOccurrence(peakHours: PeakHours, now: Date, wall: WallClock): Date {
+    const boundaryToday = this.wallClockToInstant(now, peakHours.timezone, wall);
     if (boundaryToday.getTime() > now.getTime()) {
       return boundaryToday;
     }
     const tomorrow = new Date(now.getTime() + MS_PER_DAY);
-    return this.wallClockToInstant(tomorrow, peakHours.timezone, endWall);
+    return this.wallClockToInstant(tomorrow, peakHours.timezone, wall);
   }
 
   private wallClockInTimezone(now: Date, timezone: string): WallClock {
@@ -90,6 +102,15 @@ export class IntlPeakSchedule implements PeakSchedule {
 
 const MS_PER_MINUTE = 60_000;
 const MS_PER_DAY = 24 * 60 * 60_000;
+
+// A window that makes some part of the day peak: configured, and not a
+// start equal to its end.
+function isEffectiveWindow(peakHours: PeakHours | null): peakHours is PeakHours {
+  if (peakHours === null) {
+    return false;
+  }
+  return peakHours.start !== peakHours.end;
+}
 
 function parseHHMM(value: string): number {
   const match = /^(\d{2}):(\d{2})$/.exec(value);

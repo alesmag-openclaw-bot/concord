@@ -63,6 +63,7 @@ function bootServer(): { readonly server: HttpApiServer } {
     null, // listProducers
     listConsumers,
     null, // setProducerEnabled
+    null, // setProducerOffPeak
     null, // setConsumerEnabled
     null, // createContext
     null, // updateContext

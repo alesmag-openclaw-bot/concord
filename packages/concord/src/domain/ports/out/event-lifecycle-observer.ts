@@ -8,4 +8,6 @@ export interface EventLifecycleObserver {
   runStateChanged(run: Run<unknown>): void;
   pausedChanged(paused: boolean): void;
   peakHoursChanged(peakHours: PeakHours | null): void;
+  /** A producer's enabled or off-peak-only flag was persisted. */
+  producerStateChanged(producerId: string): void;
 }

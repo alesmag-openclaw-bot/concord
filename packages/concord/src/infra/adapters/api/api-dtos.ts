@@ -44,6 +44,7 @@ export interface ProducerDto {
   readonly id: string;
   readonly enabled: boolean;
   readonly disableable: boolean;
+  readonly offPeakOnly: boolean;
 }
 
 export interface ConsumerConfigParameterDto {
@@ -235,7 +236,7 @@ export function toRunFailureDto(failure: RunFailure | null): RunFailureDto | nul
 }
 
 export function toProducerDto(descriptor: ProducerDescriptor): ProducerDto {
-  return { id: descriptor.producerId, enabled: descriptor.enabled, disableable: descriptor.disableable };
+  return { id: descriptor.producerId, enabled: descriptor.enabled, disableable: descriptor.disableable, offPeakOnly: descriptor.offPeakOnly };
 }
 
 export function toConsumerConfigParameterDto(parameter: ConsumerConfigParameter): ConsumerConfigParameterDto {

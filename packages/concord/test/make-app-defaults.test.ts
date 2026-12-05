@@ -93,4 +93,41 @@ describe("MakeApp defaults", () => {
     const app = MakeApp({ eventStore: new InMemoryEventStore(), logger: noopLogger });
     expect("jobFailureNotifier" in app).toBe(false);
   });
+
+  it("exposes the consumer state repository the dispatcher consults, so a composition can ask whether a consumer is enabled", async () => {
+    const app = MakeApp({
+      eventStore: new InMemoryEventStore(),
+      logger: noopLogger,
+    });
+    const producer = new InlineProducer("test-producer");
+    app.register(producer);
+    const handler = new RecordingHandler(successfulOutcome());
+    app.register(
+      new ConsumerRegistrable(
+        new Consumer<unknown>("c-1", new TypeRule("boom"), handler, [], []),
+      ),
+    );
+    expect(app.consumerStateRepository).toBeDefined();
+    await app.start();
+
+    // Read and written through the app's member, and obeyed by the dispatcher.
+    expect(await app.consumerStateRepository.get("c-1")).toBe(true);
+    await app.consumerStateRepository.setEnabled("c-1", false);
+    expect(await app.consumerStateRepository.get("c-1")).toBe(false);
+    await producer.emit("pe-1", "boom", {});
+    await app.awaitRuns();
+    expect(handler.calls).toHaveLength(0);
+
+    await app.consumerStateRepository.setEnabled("c-1", true);
+    await producer.emit("pe-2", "boom", {});
+    await app.awaitRuns();
+    expect(handler.calls).toHaveLength(1);
+
+    await app.stop();
+  });
+
+  it("exports the off-peak-only producer surface", () => {
+    expect(typeof publicApi.SetProducerOffPeakInteractor).toBe("function");
+    expect(typeof publicApi.ProducerScheduler).toBe("function");
+  });
 });

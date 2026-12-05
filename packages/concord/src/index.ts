@@ -82,6 +82,7 @@ export { type ResolveEventTemplateFieldOptions } from "./domain/ports/in/resolve
 export { type ListProducers } from "./domain/ports/in/list-producers";
 export { type ListConsumers } from "./domain/ports/in/list-consumers";
 export { type SetProducerEnabled } from "./domain/ports/in/set-producer-enabled";
+export { type SetProducerOffPeak } from "./domain/ports/in/set-producer-off-peak";
 export { type SetConsumerEnabled } from "./domain/ports/in/set-consumer-enabled";
 export { type CreateContext } from "./domain/ports/in/create-context";
 export { type UpdateContext } from "./domain/ports/in/update-context";
@@ -183,6 +184,7 @@ export { ListEventTemplatesInteractor } from "./domain/interactors/list-event-te
 export { EmitEventTemplateInteractor } from "./domain/interactors/emit-event-template-interactor";
 export { ResolveEventTemplateFieldOptionsInteractor } from "./domain/interactors/resolve-event-template-field-options-interactor";
 export { SetProducerEnabledInteractor } from "./domain/interactors/set-producer-enabled-interactor";
+export { SetProducerOffPeakInteractor } from "./domain/interactors/set-producer-off-peak-interactor";
 export { SetConsumerEnabledInteractor } from "./domain/interactors/set-consumer-enabled-interactor";
 export { CreateContextInteractor } from "./domain/interactors/create-context-interactor";
 export { UpdateContextInteractor } from "./domain/interactors/update-context-interactor";
@@ -397,6 +399,7 @@ export { ConfigRunTimeoutResolver, RUN_TIMEOUT_MS_KEY } from "./infra/adapters/c
 export { RepositoryConsumerSecretResolver } from "./infra/adapters/config/repository-consumer-secret-resolver";
 export { IntlPeakSchedule } from "./infra/adapters/scheduling/intl-peak-schedule";
 export { OffPeakScheduler, type SchedulerTimer } from "./infra/adapters/scheduling/off-peak-scheduler";
+export { ProducerScheduler } from "./infra/adapters/scheduling/producer-scheduler";
 
 export { AGENT_CONSUMER_CONFIG_SCHEMA, AGENT_GITHUB_TOKEN_SECRET } from "./infra/adapters/consumers/agents/agent-config-schema";
 export { ConsumerGitHubClientResolver, type ResolvedGitHubIdentity } from "./infra/adapters/consumers/agents/consumer-github-client-resolver";

@@ -328,7 +328,7 @@ After bootstrap, configuration falls into four buckets:
 | --- | --- | --- |
 | **Contexts** | Named JSON blobs + secret maps that producers and consumers resolve at runtime. The best-known name is `github-repos` (which repos the GitHub PR producer targets); your own producers and consumers can define their own. | `context upsert --local=true` |
 | **Consumer config & secrets** | Per-consumer key/value pairs (`modelId`, `agentName`) and secret values (`githubToken`). | `consumer-config set`, `consumer-secret set/delete` |
-| **Peak hours & off-peak** | A single `PeakHours` window (HH:MM + IANA zone). Consumers opt in to off-peak deferral individually. | `peak-hours get/set/clear`, `consumer-off-peak set` |
+| **Peak hours & off-peak** | A single `PeakHours` window (HH:MM + IANA zone). Consumers opt in to off-peak deferral individually; a producer can be restricted to off-peak. | `peak-hours get/set/clear`, `consumer-off-peak set`, `producer-off-peak set` |
 | **Pause & enabled flags** | A global pause that stops ALL event dispatch, plus per-producer and per-consumer enable bits. | `pause get/set`, `consumer enable/disable`, `producer enable/disable` |
 
 All four buckets are persisted in the same SQLite file and read live by the
@@ -424,8 +424,44 @@ concord consumer-off-peak set --id heavy-worker --value false   # opt back out
 ### 8.3 How it interacts with pause
 
 Pause (§9) is a hard stop: when paused, **no** events are dispatched, peak or
-off-peak. Pause always wins. Off-peak only reschedules peak-hour work; it never
-triggers work on its own.
+off-peak. Pause always wins. Off-peak only reschedules peak-hour work; by
+itself it never triggers work — the one exception being the producers flagged
+off-peak-only (§8.4), which the engine starts once it is off-peak so that
+they can poll.
+
+### 8.4 Restrict a producer to off-peak
+
+Where `consumer-off-peak set` defers a consumer's **runs** during peak,
+`producer-off-peak set` keeps a producer from **polling** during peak at all.
+A flagged producer is started only while it is enabled, the app is not paused
+and the instant is off-peak, and is stopped otherwise — so it emits nothing,
+not even events the engine would mute. A producer that is not flagged runs
+from boot to shutdown, as before. The flag is persisted per producer and is
+off by default.
+
+```bash
+concord producer-off-peak set --id spec-pool --value true
+# {"producerId":"spec-pool","offPeakOnly":true}
+
+concord producer-off-peak set --id spec-pool --value false   # back to always-on
+```
+
+- `--value` accepts `true`, `1`, `false` or `0`; anything else exits `2`.
+- Only the producers your composition registers can be flagged. The system
+  producers (§9.2) ignore the flag.
+- **This is for polling producers** — ones that scan on a timer and emit when
+  they find work, like the GitHub PR producer. **Never flag a producer that
+  emits from inside consumer runs**, such as an agent consumer's inline
+  producer: it would be stopped whenever it is peak, paused or disabled, and
+  the handler that then emits through it would fail.
+- The dashboard's Producers page has the same switch, in the **Off peak
+  only** column, and applies it at once. The CLI writes the database
+  directly: a running server re-reads the flag when peak hours change, when
+  the pause state changes, when that producer is switched from the dashboard,
+  at a peak boundary it is already waiting for, or when it restarts. Use the
+  dashboard (or restart the server) when the change must apply immediately.
+- With no window configured, or a window whose start equals its end, every
+  instant is off-peak: a flagged producer then simply follows its enable bit.
 
 ---
 
@@ -435,7 +471,8 @@ triggers work on its own.
 
 `pause set --paused true` parks the entire dispatcher. Producers keep running
 (they will still emit events into the store), but no consumer runs are
-started until you clear it.
+started until you clear it. Producers flagged off-peak-only (§8.4) are the
+exception: they are stopped while the app is paused.
 
 ```bash
 concord pause set --paused true     # stop dispatching
@@ -482,6 +519,7 @@ Disabled consumers still appear in `GET /api/consumers` with
 | `producer disable --id <id>` | one producer | that producer's polling; existing events already in the store still dispatch |
 | `consumer disable --id <id>` | one consumer | that consumer's runs; everything else keeps flowing |
 | `consumer-off-peak set --value true` | one consumer | that consumer's peak-hour runs (deferred, not stopped) |
+| `producer-off-peak set --value true` | one producer | that producer's polling while it is peak, paused or disabled (stopped, not deferred) |
 
 ---
 
@@ -519,14 +557,16 @@ concord consumer enable  --id <consumerId>
 concord consumer disable --id <consumerId>
 concord producer enable  --id <producerId>
 concord producer disable --id <producerId>
+concord producer-off-peak set --id <producerId> --value <true|false>
 ```
 
 Notes on flag syntax:
 
 - The argv parser treats every `--flag` as a key/value pair. Bare boolean flags
   like `--local` are NOT supported; always write `--local=true` (or `--local 1`).
-  For `pause set --paused` and `consumer-off-peak set --value`, the value is
-  required and must be `true` or `false`.
+  For `pause set --paused`, `consumer-off-peak set --value` and
+  `producer-off-peak set --value`, the value is required and must be `true` or
+  `false` (`1` and `0` are accepted too).
 - Local commands write to SQLite immediately and close the connection before
   returning. They never need the server to be up.
 - All commands print a single JSON line on stdout on success and exit `0`.
@@ -571,6 +611,17 @@ skipped with a log line explaining why (for example, missing credentials).
 Two requirements: (1) the global window is set (`peak-hours get` is non-null),
 and (2) the consumer is opted in (`consumer-off-peak set --value true`). Both
 must be true for a given consumer to defer.
+
+**`producer-off-peak set` seems to do nothing.**
+Check three things. (1) A window is set (`peak-hours get` is non-null): with
+no window every instant is off-peak and the flag changes nothing. (2) The id
+is a producer your composition registered — the flag on anything else is
+ignored. (3) The server has re-read the flag: the CLI writes the database
+directly, and a running server picks the change up only when peak hours
+change, when the pause state changes, when that producer is switched from the
+dashboard, at a peak boundary it is already waiting for, or when it restarts
+(§8.4). The Producers page shows the stored flag in the **Off peak only**
+column.
 
 ---
 

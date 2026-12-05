@@ -1,5 +1,5 @@
-import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,8 +14,13 @@ import {
   SecureRemotePasswordIssuer,
   SqliteCredentialStore,
   SqliteDatabase,
+  SqlitePersistenceFactory,
   TEST_ARGON2ID_PARAMETERS,
   success,
+  builtinCommandHandlers,
+  parseArgv,
+  runCommand,
+  type CommandHandler,
   type Rule,
   type Handler,
   type Run,
@@ -28,6 +33,7 @@ import { userCreateCommand } from "../../src/cli/commands/user-create-command";
 import { userDeleteCommand } from "../../src/cli/commands/user-delete-command";
 import { eventEmitCommand } from "../../src/cli/commands/event-emit-command";
 import { contextUpsertCommand } from "../../src/cli/commands/context-upsert-command";
+import { producerOffPeakCommand } from "../../src/cli/commands/producer-off-peak-command";
 import { buildUserCommandDeps } from "../../src/cli/main/compose";
 
 interface TempDb {
@@ -64,6 +70,15 @@ function resolveApiBaseUrl(app: App): string {
     }
   }
   throw new Error("No started API server found on App");
+}
+
+// Reads a producer's off-peak-only flag back through a connection of its
+// own, so an assertion never depends on the one a command closed.
+async function readProducerFlag(databasePath: string, producerId: string): Promise<boolean> {
+  const bundle = new SqlitePersistenceFactory(databasePath).create();
+  const flag = await bundle.producerStateRepository.getOffPeakOnly(producerId);
+  await bundle.database.close();
+  return flag;
 }
 
 class CliEventRule implements Rule<unknown> {
@@ -260,5 +275,136 @@ describe("context upsert command", () => {
       region: "eu-central-1",
       account: "639966646786",
     });
+  });
+});
+
+describe("producer off-peak command", () => {
+  it("persists the flag against a temp sqlite database and returns the producerId with the flag read back", async () => {
+    const temp = newTempDb();
+
+    const flagged = await producerOffPeakCommand({
+      deps: { bundle: new SqlitePersistenceFactory(temp.path).create() },
+      producerId: "spec-pool",
+      offPeakOnly: true,
+    });
+    expect(flagged).toEqual({ producerId: "spec-pool", offPeakOnly: true });
+    expect(await readProducerFlag(temp.path, "spec-pool")).toBe(true);
+    // A producer that was never flagged reads false.
+    expect(await readProducerFlag(temp.path, "github-pr")).toBe(false);
+
+    const cleared = await producerOffPeakCommand({
+      deps: { bundle: new SqlitePersistenceFactory(temp.path).create() },
+      producerId: "spec-pool",
+      offPeakOnly: false,
+    });
+    expect(cleared).toEqual({ producerId: "spec-pool", offPeakOnly: false });
+    expect(await readProducerFlag(temp.path, "spec-pool")).toBe(false);
+  });
+});
+
+describe("producer-off-peak set command", () => {
+  /** Stands in for the process ending at `process.exit`, which a test cannot
+   * call; carries the argument the handler passed. */
+  class SimulatedProcessExit extends Error {
+    public constructor(public readonly exitArgument: string | number | null | undefined) {
+      super(`process.exit(${String(exitArgument)})`);
+    }
+  }
+
+  interface CliRun {
+    readonly exitCode: number;
+    readonly stdout: string[];
+    readonly stderr: string[];
+  }
+
+  function handler(): CommandHandler {
+    const registered = builtinCommandHandlers()["producer-off-peak set"];
+    if (registered === undefined) {
+      throw new Error("producer-off-peak set is not registered among the built-in commands");
+    }
+    return registered;
+  }
+
+  // Runs the command the way `concord producer-off-peak set …` would, with
+  // the process streams captured and `process.exit` turned into a thrown
+  // marker carrying the exit code.
+  async function run(args: string[]): Promise<CliRun> {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const capture = (chunks: string[]) => (chunk: unknown): boolean => {
+      chunks.push(String(chunk));
+      return true;
+    };
+    const writeStdout = vi.spyOn(process.stdout, "write").mockImplementation(capture(stdout));
+    const writeStderr = vi.spyOn(process.stderr, "write").mockImplementation(capture(stderr));
+    const exit = vi.spyOn(process, "exit").mockImplementation((code?: string | number | null): never => {
+      throw new SimulatedProcessExit(code);
+    });
+    try {
+      const exitCode = await handler()(parseArgv(args));
+      return { exitCode, stdout, stderr };
+    } catch (cause) {
+      if (cause instanceof SimulatedProcessExit) {
+        const exitCode = typeof cause.exitArgument === "number" ? cause.exitArgument : 0;
+        return { exitCode, stdout, stderr };
+      }
+      throw cause;
+    } finally {
+      writeStdout.mockRestore();
+      writeStderr.mockRestore();
+      exit.mockRestore();
+    }
+  }
+
+  it("prints one JSON line with the producerId and offPeakOnly, and persists the flag", async () => {
+    const temp = newTempDb();
+
+    const flagged = await run(["producer-off-peak", "set", "--id", "spec-pool", "--value", "true", "--database", temp.path]);
+    expect(flagged.exitCode).toBe(0);
+    expect(flagged.stdout).toEqual([`${JSON.stringify({ producerId: "spec-pool", offPeakOnly: true })}\n`]);
+    expect(flagged.stderr).toEqual([]);
+    expect(await readProducerFlag(temp.path, "spec-pool")).toBe(true);
+
+    const cleared = await run(["producer-off-peak", "set", "--id", "spec-pool", "--value", "false", "--database", temp.path]);
+    expect(cleared.exitCode).toBe(0);
+    expect(cleared.stdout).toEqual([`${JSON.stringify({ producerId: "spec-pool", offPeakOnly: false })}\n`]);
+    expect(await readProducerFlag(temp.path, "spec-pool")).toBe(false);
+  });
+
+  it("accepts 1 and 0 as true and false", async () => {
+    const temp = newTempDb();
+
+    const one = await run(["producer-off-peak", "set", "--id", "spec-pool", "--value", "1", "--database", temp.path]);
+    expect(one.exitCode).toBe(0);
+    expect(one.stdout).toEqual([`${JSON.stringify({ producerId: "spec-pool", offPeakOnly: true })}\n`]);
+
+    const zero = await run(["producer-off-peak", "set", "--id", "spec-pool", "--value", "0", "--database", temp.path]);
+    expect(zero.exitCode).toBe(0);
+    expect(zero.stdout).toEqual([`${JSON.stringify({ producerId: "spec-pool", offPeakOnly: false })}\n`]);
+  });
+
+  it("rejects a --value that is not true, 1, false or 0 with exit code 2, before the database is touched", async () => {
+    const temp = newTempDb();
+
+    const result = await run(["producer-off-peak", "set", "--id", "spec-pool", "--value", "yes", "--database", temp.path]);
+
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toEqual(['concord: --value must be "true" or "false"\n']);
+    expect(result.stdout).toEqual([]);
+    expect(existsSync(temp.path)).toBe(false);
+  });
+
+  it("requires --value and --id, exiting with code 2", async () => {
+    const temp = newTempDb();
+
+    const noValue = await run(["producer-off-peak", "set", "--id", "spec-pool", "--database", temp.path]);
+    expect(noValue.exitCode).toBe(2);
+    expect(noValue.stderr).toEqual(["concord: missing required flag --value\n"]);
+    expect(noValue.stdout).toEqual([]);
+
+    const noId = await run(["producer-off-peak", "set", "--value", "true", "--database", temp.path]);
+    expect(noId.exitCode).toBe(2);
+    expect(noId.stderr).toEqual(["concord: missing required flag --id\n"]);
+    expect(noId.stdout).toEqual([]);
   });
 });

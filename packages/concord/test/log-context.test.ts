@@ -160,7 +160,7 @@ describe("RunDispatcher log-context enrichment", () => {
       new InMemoryRunAbortRegistry(),
       clock,
       new InMemoryPeakHoursRepository(),
-      { isPeakAt: () => false, nextOffPeakBoundary: () => null },
+      { isPeakAt: () => false, nextOffPeakBoundary: () => null, nextPeakBoundary: () => null },
       new InMemoryConsumerStateRepository(),
       registry,
       new FixedRunTimeoutResolver(DEFAULT_RUN_TIMEOUT_MS),

@@ -147,7 +147,7 @@ function buildWiring(
     abortRegistry,
     clock,
     new InMemoryPeakHoursRepository(),
-    { isPeakAt: () => false, nextOffPeakBoundary: () => null },
+    { isPeakAt: () => false, nextOffPeakBoundary: () => null, nextPeakBoundary: () => null },
     consumerStateRepository,
     consumerRegistry,
     new FixedRunTimeoutResolver(execTimeoutMs),

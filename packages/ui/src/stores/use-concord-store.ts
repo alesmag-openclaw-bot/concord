@@ -151,6 +151,21 @@ export const useConcordStore = defineStore("concord", () => {
     }
   }
 
+  async function setProducerOffPeak(id: string, offPeakOnly: boolean): Promise<void> {
+    const index = producers.value.findIndex((item) => item.id === id);
+    if (index === -1) {
+      return;
+    }
+    const previous = producers.value[index].offPeakOnly;
+    producers.value[index] = { ...producers.value[index], offPeakOnly };
+    try {
+      await api.setProducerOffPeak(id, offPeakOnly);
+    } catch (cause) {
+      producers.value[index] = { ...producers.value[index], offPeakOnly: previous };
+      error.value = cause instanceof Error ? cause.message : String(cause);
+    }
+  }
+
   async function setConsumerEnabled(id: string, enabled: boolean): Promise<void> {
     const index = consumers.value.findIndex((item) => item.id === id);
     if (index === -1) {
@@ -694,6 +709,7 @@ export const useConcordStore = defineStore("concord", () => {
     updateContext,
     deleteContext,
     setProducerEnabled,
+    setProducerOffPeak,
     setConsumerEnabled,
     setConsumerWaitForOffPeak,
     setConsumerConfig,

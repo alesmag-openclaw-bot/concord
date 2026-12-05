@@ -7,14 +7,17 @@ import { failure } from "../src/domain/result";
 import type { Producer } from "../src/domain/ports/in/producer";
 import type { EventSink } from "../src/domain/ports/in/event-sink";
 import type { Registration } from "../src/domain/ports/in/registration";
+import type { SetProducerOffPeak } from "../src/domain/ports/in/set-producer-off-peak";
 import { MakeApp } from "../src/infra/main/make-app";
 import { HttpApiServer } from "../src/infra/adapters/api/http-api-server";
+import type { ProducerDto } from "../src/infra/adapters/api/api-dtos";
 import { StreamBroadcaster } from "../src/infra/adapters/api/stream-broadcaster";
 import { InMemoryEventStore } from "../src/infra/adapters/stores/in-memory-event-store";
 import { InMemoryRunRepository } from "../src/infra/adapters/stores/in-memory-run-repository";
 import { InMemoryProducerStateRepository } from "../src/infra/adapters/stores/in-memory-producer-state-repository";
 import { InMemoryConsumerStateRepository } from "../src/infra/adapters/stores/in-memory-consumer-state-repository";
 import { InMemoryPauseStateRepository } from "../src/infra/adapters/stores/in-memory-pause-state-repository";
+import { InMemoryPeakHoursRepository } from "../src/infra/adapters/stores/in-memory-peak-hours-repository";
 import { InMemoryConsumerRegistry } from "../src/infra/adapters/registry/in-memory-consumer-registry";
 import { InMemoryProducerRegistry } from "../src/infra/adapters/registry/in-memory-producer-registry";
 import { InMemoryRunAbortRegistry } from "../src/infra/adapters/registry/in-memory-run-abort-registry";
@@ -25,6 +28,8 @@ import { InMemoryConsumerConfigRepository } from "../src/infra/adapters/stores/i
 import { MergingConsumerConfigResolver } from "../src/infra/adapters/config/merging-consumer-config-resolver";
 import { RepositoryConsumerSecretResolver } from "../src/infra/adapters/config/repository-consumer-secret-resolver";
 import { SetProducerEnabledInteractor } from "../src/domain/interactors/set-producer-enabled-interactor";
+import { SetProducerOffPeakInteractor } from "../src/domain/interactors/set-producer-off-peak-interactor";
+import { NoOpEventLifecycleObserver } from "../src/infra/adapters/api/no-op-event-lifecycle-observer";
 import { SetConsumerEnabledInteractor } from "../src/domain/interactors/set-consumer-enabled-interactor";
 import { GetPauseStateInteractor } from "../src/domain/interactors/get-pause-state-interactor";
 import { SetPauseStateInteractor } from "../src/domain/interactors/set-pause-state-interactor";
@@ -54,6 +59,7 @@ import { buildLoginSession, signHeaders } from "./auth-helpers";
 import type { LoginSession } from "./auth-helpers";
 import {
   FixedClock,
+  FakePeakSchedule,
   HangingHandler,
   RecordingHandler,
   SequentialIdGenerator,
@@ -140,6 +146,37 @@ class OnDemandProducer implements Producer {
     }
     await this.sink.emit(event);
   }
+}
+
+// Counts how often the engine starts and stops it, so tests can observe the
+// producer scheduler's decisions through the API.
+class CountingProducer implements Producer {
+  public starts = 0;
+  public stops = 0;
+
+  public constructor(public readonly producerId: string) {}
+
+  public register(registration: Registration): void {
+    registration.addProducer(this);
+  }
+
+  public async start(): Promise<void> {
+    this.starts += 1;
+  }
+
+  public async stop(): Promise<void> {
+    this.stops += 1;
+  }
+}
+
+interface ProducerFixture {
+  readonly registry: InMemoryProducerRegistry;
+  readonly states: InMemoryProducerStateRepository;
+}
+
+interface ApiErrorBody {
+  readonly ok: boolean;
+  readonly error: { code: string; message: string };
 }
 
 interface FakeWidgetPayload extends WidgetPayload {
@@ -590,9 +627,11 @@ describe("HTTP API — producers and consumers management", () => {
     const configRepository = new InMemoryConsumerConfigRepository();
     const configResolver = new MergingConsumerConfigResolver(consumerRegistry, configRepository);
     const descriptorBuilder = new ConsumerDescriptorBuilder(consumerRegistry, consumerStates, configResolver, new RepositoryConsumerSecretResolver(consumerRegistry, configRepository));
+    const observer = new NoOpEventLifecycleObserver();
     const listProducers = new ListProducersInteractor(producerRegistry, producerStates);
     const listConsumers = new ListConsumersInteractor(consumerRegistry, descriptorBuilder);
-    const setProducerEnabled = new SetProducerEnabledInteractor(producerRegistry, producerStates);
+    const setProducerEnabled = new SetProducerEnabledInteractor(producerRegistry, producerStates, observer);
+    const setProducerOffPeak = new SetProducerOffPeakInteractor(producerRegistry, producerStates, observer);
     const setConsumerEnabled = new SetConsumerEnabledInteractor(consumerRegistry, consumerStates);
     server = new HttpApiServer(
       "127.0.0.1",
@@ -603,6 +642,7 @@ describe("HTTP API — producers and consumers management", () => {
       listProducers,
       listConsumers,
       setProducerEnabled,
+      setProducerOffPeak,
       setConsumerEnabled,
       null,
       null,
@@ -640,7 +680,7 @@ describe("HTTP API — producers and consumers management", () => {
       "/api/producers",
     );
     expect(producers.status).toBe(200);
-    expect(producers.body.data).toEqual([{ id: "p-1", enabled: true, disableable: true }]);
+    expect(producers.body.data).toEqual([{ id: "p-1", enabled: true, disableable: true, offPeakOnly: false }]);
 
     const consumers = await apiRequest<{ ok: boolean; data: { id: string; enabled: boolean; waitForOffPeak: boolean; configParameters: unknown[]; configValues: Record<string, string> }[] }>(
       baseUrl,
@@ -756,6 +796,250 @@ describe("HTTP API — producers and consumers management", () => {
   });
 });
 
+describe("HTTP API — PUT /api/producers/:id/off-peak-only", () => {
+  let server: HttpApiServer | null = null;
+
+  afterEach(async () => {
+    if (server !== null) {
+      await server.close();
+      server = null;
+    }
+  });
+
+  // Two producers: one a composition registered, which can be flagged, and
+  // one of the engine's own, which cannot.
+  function producers(): ProducerFixture {
+    const registry = new InMemoryProducerRegistry();
+    registry.register({ producerId: "spec-pool", disableable: true });
+    registry.register({ producerId: "web-ui", disableable: false });
+    return { registry, states: new InMemoryProducerStateRepository() };
+  }
+
+  function interactor(fixture: ProducerFixture): SetProducerOffPeakInteractor {
+    return new SetProducerOffPeakInteractor(fixture.registry, fixture.states, new NoOpEventLifecycleObserver());
+  }
+
+  function boot(fixture: ProducerFixture, setProducerOffPeak: SetProducerOffPeak | null): Promise<string> {
+    const broadcaster = new StreamBroadcaster();
+    server = new HttpApiServer(
+      "127.0.0.1",
+      0,
+      new InMemoryEventStore(),
+      new InMemoryRunRepository(),
+      broadcaster,
+      new ListProducersInteractor(fixture.registry, fixture.states),
+      null,
+      null,
+      setProducerOffPeak,
+    );
+    return server.start().then(() => `http://127.0.0.1:${server!.address!.port}`);
+  }
+
+  const OFF_PEAK_ROUTE = "/api/producers/spec-pool/off-peak-only";
+
+  it("sets the flag and answers 200 with the producer dto", async () => {
+    const fixture = producers();
+    await fixture.states.setEnabled("spec-pool", false);
+    const baseUrl = await boot(fixture, interactor(fixture));
+
+    const flagged = await requestWithBody<{ ok: boolean; data: ProducerDto }>(
+      baseUrl,
+      "PUT",
+      OFF_PEAK_ROUTE,
+      { offPeakOnly: true },
+    );
+    expect(flagged.status).toBe(200);
+    expect(flagged.body.data).toEqual({ id: "spec-pool", enabled: false, disableable: true, offPeakOnly: true });
+    expect(await fixture.states.getOffPeakOnly("spec-pool")).toBe(true);
+    // Toggling the off-peak flag never changes the enabled flag.
+    expect(await fixture.states.get("spec-pool")).toBe(false);
+
+    const cleared = await requestWithBody<{ ok: boolean; data: ProducerDto }>(
+      baseUrl,
+      "PUT",
+      OFF_PEAK_ROUTE,
+      { offPeakOnly: false },
+    );
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.data).toEqual({ id: "spec-pool", enabled: false, disableable: true, offPeakOnly: false });
+    expect(await fixture.states.getOffPeakOnly("spec-pool")).toBe(false);
+  });
+
+  it("answers 400 for a body without a boolean offPeakOnly field, and persists nothing", async () => {
+    const fixture = producers();
+    const baseUrl = await boot(fixture, interactor(fixture));
+
+    const missing = await requestWithBody<ApiErrorBody>(baseUrl, "PUT", OFF_PEAK_ROUTE, {});
+    expect(missing.status).toBe(400);
+    expect(missing.body.error).toEqual({
+      code: "BAD_REQUEST",
+      message: "Request body must contain a boolean 'offPeakOnly' field",
+    });
+
+    const nonBoolean = await requestWithBody<ApiErrorBody>(baseUrl, "PUT", OFF_PEAK_ROUTE, { offPeakOnly: "true" });
+    expect(nonBoolean.status).toBe(400);
+    expect(nonBoolean.body.error).toEqual({
+      code: "BAD_REQUEST",
+      message: "Request body must contain a boolean 'offPeakOnly' field",
+    });
+
+    const notAnObject = await requestWithBody<ApiErrorBody>(baseUrl, "PUT", OFF_PEAK_ROUTE, undefined, "[]");
+    expect(notAnObject.status).toBe(400);
+    expect(notAnObject.body.error).toEqual({
+      code: "BAD_REQUEST",
+      message: "Request body must be a JSON object with a boolean 'offPeakOnly' field",
+    });
+
+    const notJson = await requestWithBody<ApiErrorBody>(baseUrl, "PUT", OFF_PEAK_ROUTE, undefined, "{");
+    expect(notJson.status).toBe(400);
+    expect(notJson.body.error).toEqual({ code: "BAD_REQUEST", message: "Request body must be valid JSON" });
+
+    expect(await fixture.states.getOffPeakOnly("spec-pool")).toBe(false);
+  });
+
+  it("answers 404 for an unknown producer id", async () => {
+    const fixture = producers();
+    const baseUrl = await boot(fixture, interactor(fixture));
+
+    const result = await requestWithBody<ApiErrorBody>(
+      baseUrl,
+      "PUT",
+      "/api/producers/ghost/off-peak-only",
+      { offPeakOnly: true },
+    );
+    expect(result.status).toBe(404);
+    expect(result.body.error.code).toBe("NOT_FOUND");
+  });
+
+  it("answers 403 for a producer that cannot be disabled", async () => {
+    const fixture = producers();
+    const baseUrl = await boot(fixture, interactor(fixture));
+
+    const result = await requestWithBody<ApiErrorBody>(
+      baseUrl,
+      "PUT",
+      "/api/producers/web-ui/off-peak-only",
+      { offPeakOnly: true },
+    );
+    expect(result.status).toBe(403);
+    expect(result.body.error.code).toBe("FORBIDDEN");
+    expect(await fixture.states.getOffPeakOnly("web-ui")).toBe(false);
+  });
+
+  it("answers 404 when no set-producer-off-peak handler is wired", async () => {
+    const fixture = producers();
+    const baseUrl = await boot(fixture, null);
+
+    const result = await requestWithBody<ApiErrorBody>(baseUrl, "PUT", OFF_PEAK_ROUTE, { offPeakOnly: true });
+    expect(result.status).toBe(404);
+    expect(result.body.error.code).toBe("NOT_FOUND");
+    expect(await fixture.states.getOffPeakOnly("spec-pool")).toBe(false);
+  });
+
+  it("carries offPeakOnly on every entry of GET /api/producers", async () => {
+    const fixture = producers();
+    const baseUrl = await boot(fixture, interactor(fixture));
+
+    const before = await apiRequest<{ ok: boolean; data: ProducerDto[] }>(baseUrl, "/api/producers");
+    expect(before.status).toBe(200);
+    expect(before.body.data).toEqual([
+      { id: "spec-pool", enabled: true, disableable: true, offPeakOnly: false },
+      { id: "web-ui", enabled: true, disableable: false, offPeakOnly: false },
+    ]);
+
+    await requestWithBody<{ ok: boolean; data: ProducerDto }>(baseUrl, "PUT", OFF_PEAK_ROUTE, { offPeakOnly: true });
+
+    const after = await apiRequest<{ ok: boolean; data: ProducerDto[] }>(baseUrl, "/api/producers");
+    expect(after.status).toBe(200);
+    expect(after.body.data).toEqual([
+      { id: "spec-pool", enabled: true, disableable: true, offPeakOnly: true },
+      { id: "web-ui", enabled: true, disableable: false, offPeakOnly: false },
+    ]);
+  });
+});
+
+describe("HTTP API — off-peak-only producers through MakeApp", () => {
+  let app: App | null = null;
+
+  afterEach(async () => {
+    if (app !== null) {
+      await app.stop();
+      app = null;
+    }
+  });
+
+  async function signedPutJson(
+    baseUrl: string,
+    session: LoginSession,
+    path: string,
+    payload: unknown,
+  ): Promise<{ status: number; body: unknown }> {
+    const bodyText = JSON.stringify(payload);
+    const signed = signHeaders(session, "PUT", path, bodyText);
+    const response = await fetch(`http://${baseUrl}${path}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", ...signed },
+      body: bodyText,
+    });
+    return { status: response.status, body: (await response.json()) as unknown };
+  }
+
+  it("setting the flag through the API stops a running producer in peak, and clearing it restarts the producer", async () => {
+    // A peak window that covers the whole day, and a schedule that reports
+    // every instant inside it as peak.
+    const peakHoursRepository = new InMemoryPeakHoursRepository();
+    await peakHoursRepository.set({ start: "00:00", end: "23:59", timezone: "UTC" });
+    const credentialStore = new InMemoryCredentialStore();
+    const producer = new CountingProducer("spec-pool");
+    app = MakeApp({
+      eventStore: new InMemoryEventStore(),
+      runRepository: new InMemoryRunRepository(),
+      peakHoursRepository,
+      peakSchedule: new FakePeakSchedule(true),
+      credentialStore,
+      api: { host: "127.0.0.1", port: 0 },
+      auth: {
+        argon2: TEST_ARGON2ID_PARAMETERS,
+        handshakeTtlMs: 30_000,
+        sessionLifetimeMs: 3_600_000,
+        freshnessWindowMs: 5 * 60 * 1000,
+        pepper: "integration-pepper",
+      },
+    });
+    app.register(producer);
+    await app.start();
+    const baseUrl = resolveApiBaseUrl(app);
+    await seedCredential(credentialStore, "alice", "secret");
+    const session = await buildLoginSession(baseUrl, "alice", "secret");
+
+    // Unflagged at boot, the producer runs as it always did.
+    expect(producer.starts).toBe(1);
+    expect(producer.stops).toBe(0);
+
+    const flagged = await signedPutJson(baseUrl, session, "/api/producers/spec-pool/off-peak-only", { offPeakOnly: true });
+    expect(flagged.status).toBe(200);
+    expect(flagged.body).toEqual({
+      ok: true,
+      data: { id: "spec-pool", enabled: true, disableable: true, offPeakOnly: true },
+    });
+
+    // In peak, the rule disengages the producer the flag was just set on.
+    await waitFor(() => (producer.stops === 1 ? producer.stops : undefined));
+    expect(producer.starts).toBe(1);
+
+    const cleared = await signedPutJson(baseUrl, session, "/api/producers/spec-pool/off-peak-only", { offPeakOnly: false });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body).toEqual({
+      ok: true,
+      data: { id: "spec-pool", enabled: true, disableable: true, offPeakOnly: false },
+    });
+
+    // Clearing the flag returns the producer to always-on, peak or not.
+    await waitFor(() => (producer.starts === 2 ? producer.starts : undefined));
+    expect(producer.stops).toBe(1);
+  });
+});
+
 describe("HTTP API — contexts CRUD", () => {
   let server: HttpApiServer | null = null;
 
@@ -780,6 +1064,7 @@ describe("HTTP API — contexts CRUD", () => {
       eventStore,
       runRepository,
       broadcaster,
+      null,
       null,
       null,
       null,
@@ -965,6 +1250,7 @@ describe("HTTP API — contexts secrets contract", () => {
       eventStore,
       runRepository,
       broadcaster,
+      null,
       null,
       null,
       null,
@@ -1292,6 +1578,7 @@ describe("HTTP API — pause, replay, abort, restart", () => {
       eventStore,
       runRepository,
       broadcaster,
+      null,
       null,
       null,
       null,
@@ -1783,6 +2070,7 @@ describe("HTTP API — widgets", () => {
       new InMemoryEventStore(),
       new InMemoryRunRepository(),
       broadcaster,
+      null,
       null,
       null,
       null,

@@ -180,12 +180,26 @@ export interface ListOpenIssuesCall {
   readonly labels: readonly string[] | undefined;
 }
 
+export interface AddLabelsCall {
+  readonly ref: RepoRef;
+  readonly number: number;
+  readonly labels: readonly string[];
+}
+
+export interface RemoveLabelCall {
+  readonly ref: RepoRef;
+  readonly number: number;
+  readonly label: string;
+}
+
 export class RecordingGitHubClient implements GitHubClient {
   public readonly comments: Array<{ ref: RepoRef; number: number; body: string }> = [];
   public readonly reviews: ReviewCall[] = [];
   public readonly merges: MergeCall[] = [];
   public readonly listIssueCommentsCalls: number[] = [];
   public readonly listOpenIssuesCalls: ListOpenIssuesCall[] = [];
+  public readonly addedLabels: AddLabelsCall[] = [];
+  public readonly removedLabels: RemoveLabelCall[] = [];
   private readonly prsByHead: Map<string, PullRequest> = new Map();
   private readonly prsByRepo: Map<string, PullRequest[]> = new Map();
   private readonly prByRefNumber: Map<string, PullRequest> = new Map();
@@ -264,6 +278,14 @@ export class RecordingGitHubClient implements GitHubClient {
 
   public async createIssueComment(ref: RepoRef, number: number, body: string): Promise<void> {
     this.comments.push({ ref, number, body });
+  }
+
+  public async addLabels(ref: RepoRef, number: number, labels: readonly string[]): Promise<void> {
+    this.addedLabels.push({ ref, number, labels: [...labels] });
+  }
+
+  public async removeLabel(ref: RepoRef, number: number, label: string): Promise<void> {
+    this.removedLabels.push({ ref, number, label });
   }
 
   public async createReview(ref: RepoRef, number: number, event: ReviewEvent, body: string): Promise<void> {

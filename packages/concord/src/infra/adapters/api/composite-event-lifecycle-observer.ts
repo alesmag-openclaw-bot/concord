@@ -39,4 +39,10 @@ export class CompositeEventLifecycleObserver implements EventLifecycleObserver {
       observer.peakHoursChanged(peakHours);
     }
   }
+
+  public producerStateChanged(producerId: string): void {
+    for (const observer of this.observers) {
+      observer.producerStateChanged(producerId);
+    }
+  }
 }

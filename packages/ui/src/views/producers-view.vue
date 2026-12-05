@@ -15,6 +15,10 @@ onMounted(() => {
 function handleToggle(id: string, enabled: boolean): void {
   void store.setProducerEnabled(id, enabled);
 }
+
+function handleToggleOffPeak(id: string, offPeakOnly: boolean): void {
+  void store.setProducerOffPeak(id, offPeakOnly);
+}
 </script>
 
 <template>
@@ -28,6 +32,7 @@ function handleToggle(id: string, enabled: boolean): void {
           <tr class="border-b border-border">
             <th class="px-3 py-2 font-heading text-xs font-medium uppercase tracking-wider text-secondary">ID</th>
             <th class="px-3 py-2 font-heading text-xs font-medium uppercase tracking-wider text-secondary">Enabled</th>
+            <th class="px-3 py-2 font-heading text-xs font-medium uppercase tracking-wider text-secondary">Off peak only</th>
           </tr>
         </thead>
         <tbody>
@@ -36,6 +41,7 @@ function handleToggle(id: string, enabled: boolean): void {
             :key="producer.id"
             :producer="producer"
             @toggle="handleToggle"
+            @toggle-off-peak="handleToggleOffPeak"
           />
         </tbody>
       </table>
@@ -45,6 +51,7 @@ function handleToggle(id: string, enabled: boolean): void {
           :key="producer.id"
           :producer="producer"
           @toggle="handleToggle"
+          @toggle-off-peak="handleToggleOffPeak"
         />
       </div>
     </template>

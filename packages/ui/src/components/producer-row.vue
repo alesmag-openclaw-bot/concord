@@ -8,6 +8,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: "toggle", id: string, enabled: boolean): void;
+  (event: "toggleOffPeak", id: string, offPeakOnly: boolean): void;
 }>();
 
 function truncate(id: string): string {
@@ -16,6 +17,10 @@ function truncate(id: string): string {
 
 function handleToggle(enabled: boolean): void {
   emit("toggle", props.producer.id, enabled);
+}
+
+function handleOffPeakToggle(offPeakOnly: boolean): void {
+  emit("toggleOffPeak", props.producer.id, offPeakOnly);
 }
 </script>
 
@@ -28,6 +33,15 @@ function handleToggle(enabled: boolean): void {
         :model-value="producer.enabled"
         label="Toggle producer enabled"
         @update:model-value="handleToggle"
+      />
+      <span v-else class="text-sm text-text-muted">Always on</span>
+    </td>
+    <td class="px-3 py-2">
+      <ToggleSwitch
+        v-if="producer.disableable"
+        :model-value="producer.offPeakOnly"
+        label="Toggle producer off peak only"
+        @update:model-value="handleOffPeakToggle"
       />
       <span v-else class="text-sm text-text-muted">Always on</span>
     </td>

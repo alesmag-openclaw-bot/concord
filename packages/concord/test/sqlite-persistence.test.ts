@@ -717,6 +717,102 @@ describe("sqlite producer and consumer state repositories", () => {
   });
 });
 
+describe("sqlite producer off-peak-only flag", () => {
+  it("round-trips independently of the enabled flag and survives a fresh connection", async () => {
+    const temp = newTempDb();
+    const database = new SqliteDatabase(temp.path);
+    const producerStates = new SqliteProducerStateRepository(database);
+
+    await producerStates.setEnabled("p-1", false);
+    await producerStates.setOffPeakOnly("p-1", true);
+    expect(await producerStates.get("p-1")).toBe(false);
+    expect(await producerStates.getOffPeakOnly("p-1")).toBe(true);
+    await producerStates.setOffPeakOnly("p-1", false);
+    expect(await producerStates.get("p-1")).toBe(false);
+    expect(await producerStates.getOffPeakOnly("p-1")).toBe(false);
+    await producerStates.setOffPeakOnly("p-1", true);
+
+    await database.close();
+
+    const reopened = new SqliteDatabase(temp.path);
+    const producerStates2 = new SqliteProducerStateRepository(reopened);
+    expect(await producerStates2.get("p-1")).toBe(false);
+    expect(await producerStates2.getOffPeakOnly("p-1")).toBe(true);
+
+    await reopened.close();
+  });
+
+  it("never lets toggling one flag clobber the other", async () => {
+    const temp = newTempDb();
+    const database = new SqliteDatabase(temp.path);
+    const producerStates = new SqliteProducerStateRepository(database);
+
+    await producerStates.setOffPeakOnly("p-1", true);
+    await producerStates.setEnabled("p-1", false);
+    expect(await producerStates.getOffPeakOnly("p-1")).toBe(true);
+
+    await producerStates.setEnabled("p-1", true);
+    await producerStates.setOffPeakOnly("p-1", false);
+    expect(await producerStates.get("p-1")).toBe(true);
+
+    // A row first written through the flag alone keeps the default state.
+    await producerStates.setOffPeakOnly("p-2", true);
+    expect(await producerStates.get("p-2")).toBe(true);
+    await producerStates.setEnabled("p-2", false);
+    expect(await producerStates.getOffPeakOnly("p-2")).toBe(true);
+
+    await database.close();
+  });
+
+  it("reads false for a producer that was never flagged", async () => {
+    const temp = newTempDb();
+    const database = new SqliteDatabase(temp.path);
+    const producerStates = new SqliteProducerStateRepository(database);
+
+    expect(await producerStates.getOffPeakOnly("never-flagged")).toBe(false);
+
+    await database.close();
+  });
+
+  it("adds the column to a database created with the old schema, keeping enabled and reading the flag as false", async () => {
+    const temp = newTempDb();
+
+    const legacy = new Database(temp.path);
+    legacy.exec(`
+      CREATE TABLE producer_states (
+        version TEXT NOT NULL,
+        id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL
+      );
+    `);
+    legacy
+      .prepare("INSERT INTO producer_states (version, id, enabled) VALUES (?, ?, ?)")
+      .run("v1", "p-disabled", 0);
+    legacy
+      .prepare("INSERT INTO producer_states (version, id, enabled) VALUES (?, ?, ?)")
+      .run("v1", "p-enabled", 1);
+    legacy.close();
+
+    const database = new SqliteDatabase(temp.path);
+    const producerStates = new SqliteProducerStateRepository(database);
+
+    const columns = database.prepare("PRAGMA table_info(producer_states)").all() as { name: string }[];
+    expect(columns.some((column) => column.name === "off_peak_only")).toBe(true);
+
+    expect(await producerStates.get("p-disabled")).toBe(false);
+    expect(await producerStates.getOffPeakOnly("p-disabled")).toBe(false);
+    expect(await producerStates.get("p-enabled")).toBe(true);
+    expect(await producerStates.getOffPeakOnly("p-enabled")).toBe(false);
+
+    // Flagging a pre-migration row leaves its enabled value alone.
+    await producerStates.setOffPeakOnly("p-disabled", true);
+    expect(await producerStates.get("p-disabled")).toBe(false);
+    expect(await producerStates.getOffPeakOnly("p-disabled")).toBe(true);
+
+    await database.close();
+  });
+});
+
 describe("events.muted migration", () => {
   it("adds the muted column to a pre-existing database and backfills as audible", async () => {
     const temp = newTempDb();
