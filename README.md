@@ -34,8 +34,8 @@ A **producer** produces an **event**. The event is signalled to every registered
 handle the event; when it does, the consumer starts a **run** — the unit of
 execution that carries the event through to completion. Runs are persisted,
 observable through an HTTP/WebSocket API and a bundled dashboard, and can be
-replayed, aborted, restarted, parked for off-peak execution, or paused
-globally.
+replayed, aborted, restarted, parked for off-peak execution or until an
+exhausted model-provider quota returns, or paused globally.
 
 Everything ships as one package, `@walde.ai/concord`, with two binaries:
 
@@ -205,6 +205,11 @@ message). The generic agent configuration schema (`modelId`, `agentName`,
 `runTimeoutMs`) is resolved per consumer id from persisted consumer
 configuration.
 
+A run whose model provider refuses a request because the account's quota is
+exhausted is parked in `WAIT_FOR_QUOTA` and started again once the quota is
+expected back, rather than failed — see *Runs that wait for provider quota*
+below.
+
 ## Writing your own producer
 
 Implement `Producer` (which extends `Registrable`). You receive a `Registration`
@@ -262,8 +267,8 @@ instant is off-peak.
 
 The flag is persisted per producer and defaults to `false`. Only a producer a
 composition registers through `app.register()` can be flagged; the engine's
-own producers (`concord`, `concord.run-input`, `web-ui`, `cli` and
-`concord.replay`) cannot. It is set through the CLI
+own producers (`concord`, `concord.run-input`, `concord.run-quota`, `web-ui`,
+`cli` and `concord.replay`) cannot. It is set through the CLI
 (`concord producer-off-peak set --id <producerId> --value true`), the route
 `PUT /api/producers/:id/off-peak-only` or the "Off peak only" switch on the
 dashboard's Producers page — see the [QUICKSTART](./QUICKSTART.md), §8.4.
@@ -278,6 +283,45 @@ The engine owns the decision, so a flagged producer needs no clock logic of
 its own. The rule is re-evaluated when peak hours change, when the app is
 paused or resumed, when one of the producer's flags is changed through the API
 or the dashboard, and at each peak boundary.
+
+### Runs that wait for provider quota
+
+A model provider can refuse a request because the account's quota is
+exhausted — a plan's five-hour allowance, say — until the quota resets. The
+refusal says nothing about the work: the same request succeeds once the
+quota returns. The engine therefore does not fail the run. It parks it in
+**`WAIT_FOR_QUOTA`**, records when to try again on the run (`quotaWait`), and
+starts the run's handler again at that instant — on the same run, in the
+same worktree — where it runs to completion, or parks again if the quota is
+still exhausted.
+
+When to try again comes from what the provider said. OpenCode classifies the
+refusal the same way for every provider (the errored turn's
+`provider.quota`), but the instant the quota resets each provider states in
+its own words. The `ModelQuotaSchedule` port reads it. A delay the provider
+stated outranks everything else; otherwise a grammar per provider reads the
+stated reset time in the zone the provider states it in — the Z.AI plans
+state it in Singapore time, not UTC; a provider that states nothing is
+retried every five minutes. `ProviderModelQuotaSchedule` ships the known
+grammars (`KNOWN_QUOTA_RESET_GRAMMARS`) and takes others through its
+constructor, and `HttpApiV2OpencodeClientFactory` accepts a schedule of its
+own.
+
+A parked run is not executing: its OpenCode server is gone, its execution
+timeout does not run, and an operator can still abort it (the dashboard, or
+`POST /api/runs/:id/abort`). Restarting it retires the parked run and starts
+a fresh one, so the work is never done twice. The wait is bounded: a run may
+wait `DEFAULT_QUOTA_WAIT_TIMEOUT_MS` (a day) in total, counted from its
+first park, and one whose quota has not returned by then fails, so the
+operator hears of it. The wait survives a restart — `QuotaWaitScheduler`
+reads the parked runs at startup and wakes each at the instant recorded on
+it. A handler may also surface the refusal itself, as a
+`ModelQuotaExhaustedError` carrying when to try again, for the dispatcher to
+park the run for; the opencode runner does so for every consumer.
+
+Every first park is announced as a `run.quota_wait` event (producer
+`concord.run-quota`), which the Telegram notifier posts to the configured
+chat with until when the run waits.
 
 ## Writing your own Registrable
 

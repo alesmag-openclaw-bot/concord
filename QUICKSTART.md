@@ -523,7 +523,58 @@ Disabled consumers still appear in `GET /api/consumers` with
 
 ---
 
-## 10. CLI reference (canonical form)
+## 10. Runs that wait for provider quota
+
+A model provider can refuse a request because the account's quota is
+exhausted — a plan's five-hour allowance, say — and say when it resets. Such
+a refusal says nothing about the work, so the engine does not fail the run
+for it. It **parks the run in `WAIT_FOR_QUOTA`** and starts the handler
+again, on the same run and in the same worktree, once the quota is expected
+back. Nothing needs to be done by hand, and nothing is retried in a tight
+loop: the parked run has no process of its own and its execution timeout
+does not run.
+
+**When the run starts again.** The run page shows it under *Waiting for
+provider quota*: the provider's message, the instant the quota is expected
+back and the next attempt, and how many attempts the run has made. The
+engine reads the instant off what the provider said:
+
+- a delay the provider stated, when it stated one;
+- else the reset time in the provider's message, read in the time zone the
+  provider states it in — the Z.AI plans (`zai-coding-plan`, `zhipuai-coding-plan`,
+  `zai`, `zhipuai`) state it in **Singapore time**, which is eight hours
+  ahead of UTC;
+- else, when the provider says nothing from which an instant follows, the
+  run is retried every five minutes until the quota returns.
+
+A provider whose message the engine does not know is retried on that
+interval; a composition can teach the engine its words with a
+`QuotaResetGrammar` (see the README, *Runs that wait for provider quota*).
+
+**What a parked run can be made to do.** Abort ends it where it stands.
+Restart retires the parked run and starts a fresh one in its place — the
+fresh run goes on at once if the quota is back, and parks in its turn if it
+is not. A run whose consumer is disabled stays parked until the consumer is
+enabled again.
+
+**How long it waits.** A run may wait a day in total, counted from its first
+park. A quota that has not returned by then fails the run, naming the
+provider's message, so that it is noticed; restart the run once the quota is
+back. A run that parks again counts the wait from its first park, not from
+the latest one.
+
+**Across a restart.** The instant of the next attempt is stored on the run.
+A parked run is woken at that instant after a restart, or at once when the
+instant passed while the server was down.
+
+**Hearing about it.** Every first park is announced as a `run.quota_wait`
+event. The Telegram notifier posts it to the configured chat, with until
+when the run waits; switch it off with `notifyRunQuotaWait` in that
+consumer's config.
+
+---
+
+## 11. CLI reference (canonical form)
 
 Every command below is `noun verb [--flag value | --flag=value]...`. Flags that
 accept JSON also accept `@<path>` to load from a file. `--database <path>` is
@@ -574,7 +625,7 @@ Notes on flag syntax:
 
 ---
 
-## 11. Day-2 operations cookbook
+## 12. Day-2 operations cookbook
 
 | Goal | Commands |
 | --- | --- |
@@ -587,7 +638,7 @@ Notes on flag syntax:
 
 ---
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 **`concord user create` on a fresh host fails with `SQLITE_CANTOPEN`.**
 The directory of `CONCORD_DATABASE_PATH` is not writable by the current user.
@@ -600,7 +651,7 @@ the CLI is hitting a different server than the one with your user. Confirm
 
 **`context upsert --local=true` is parsed as `--name` missing.**
 You wrote a bare `--local`. The parser needs `--local=true` (or `--local 1`).
-See §10.
+See §11.
 
 **Producers / consumers don't appear.**
 The server only registers them at startup. If you change `gh auth` after
@@ -611,6 +662,13 @@ skipped with a log line explaining why (for example, missing credentials).
 Two requirements: (1) the global window is set (`peak-hours get` is non-null),
 and (2) the consumer is opted in (`consumer-off-peak set --value true`). Both
 must be true for a given consumer to defer.
+
+**A run sits in `WAIT_FOR_QUOTA` longer than expected.**
+The provider's quota has not returned. The run page shows the provider's
+message and the next attempt; when the provider states its reset time the
+run is started again then, and otherwise every five minutes. A run that
+waits a day in total fails and is reported like any other failure. To start
+the run before then, restart it once the quota is back.
 
 **`producer-off-peak set` seems to do nothing.**
 Check three things. (1) A window is set (`peak-hours get` is non-null): with
@@ -625,7 +683,7 @@ column.
 
 ---
 
-## 13. Where to look in the source
+## 14. Where to look in the source
 
 | Topic | File |
 | --- | --- |
@@ -636,6 +694,7 @@ column.
 | Server bootstrap + env vars | `packages/concord/src/server/start-server.ts` |
 | HTTP API surface | `packages/concord/src/infra/adapters/api/http-api-server.ts` |
 | SQLite schema + migrations | `packages/concord/src/infra/adapters/stores/sqlite/sqlite-database.ts` |
+| Runs that wait for provider quota | `packages/concord/src/domain/interactors/run-dispatcher.ts` (parking), `packages/concord/src/infra/adapters/scheduling/quota-wait-scheduler.ts` (waking), `packages/concord/src/infra/adapters/scheduling/provider-model-quota-schedule.ts` (reading the provider's reset time) |
 | Agent consumer schema | `packages/concord/src/infra/adapters/consumers/agents/agent-config-schema.ts` |
 | `github-repos` context shape | `packages/concord/src/infra/adapters/producers/github/github-repos-context.ts` |
 | Library architecture overview | `README.md` |
