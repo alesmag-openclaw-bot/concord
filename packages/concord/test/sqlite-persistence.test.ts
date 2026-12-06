@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 
 import { Event } from "../src/domain/entities/event";
 import { Run, RunFailure } from "../src/domain/entities/run";
+import { QuotaWait } from "../src/domain/entities/quota-wait";
 import { RunForm } from "../src/domain/entities/run-form";
 import { RunUpdate } from "../src/domain/entities/run-update";
 import { EventNotFoundError, RunNotFoundError, FormNotFoundError } from "../src/domain/exceptions/errors";
@@ -219,6 +220,8 @@ describe("sqlite run repository", () => {
     const restored = await runRepository.getById("run-legacy");
     expect(restored.state).toBe("FAILED");
     expect(restored.failure).toBeNull();
+    // A row from before the column existed carries no quota wait.
+    expect(restored.quotaWait).toBeNull();
 
     const event = await eventStore.getById("evt-1");
     const failure = new RunFailure("EventHandlerError", "boom", null);
@@ -230,6 +233,48 @@ describe("sqlite run repository", () => {
 
     await database.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("round-trips a quota-parked run with its wait, across connections", async () => {
+    const temp = newTempDb();
+    const database = new SqliteDatabase(temp.path);
+    const eventStore = new SqliteEventStore(database);
+    const runRepository = new SqliteRunRepository(database);
+
+    const eventAt = new Date("2026-12-05T20:18:11.960Z");
+    const event = new Event<unknown>("evt-1", "p-1", "pevt-1", eventAt, "foo", {});
+    await eventStore.save(event);
+
+    const quotaWait = new QuotaWait(
+      new Date("2026-12-05T22:14:06.000Z"),
+      new Date("2026-12-05T22:14:06.000Z"),
+      eventAt,
+      2,
+      "zai-coding-plan",
+      "Usage limit reached for 5 hour. Your limit will reset at 2026-12-06 06:14:06",
+    );
+    const run = new Run<unknown>("run-parked", event, "c-1", "RUNNING", null, eventAt);
+    run.markWaitingForQuota(quotaWait);
+    await runRepository.save(run);
+    await database.close();
+
+    // What a restart sees: the parked run, with the instant to wake it at.
+    const reopened = new SqliteDatabase(temp.path);
+    const reopenedRepository = new SqliteRunRepository(reopened);
+    const restored = await reopenedRepository.getById("run-parked");
+    expect(restored.state).toBe("WAIT_FOR_QUOTA");
+    expect(restored.failure).toBeNull();
+    expect(restored.startedAt).toEqual(eventAt);
+    expect(restored.quotaWait).toEqual(quotaWait);
+    const parked = await reopenedRepository.listByState("WAIT_FOR_QUOTA", { limit: 10, offset: 0 });
+    expect(parked.total).toBe(1);
+    expect(parked.items[0].id).toBe("run-parked");
+
+    // A run that never parked for quota reads back without one.
+    await reopenedRepository.save(new Run<unknown>("run-plain", event, "c-1", "SUCCEEDED"));
+    expect((await reopenedRepository.getById("run-plain")).quotaWait).toBeNull();
+
+    await reopened.close();
   });
 });
 

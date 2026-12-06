@@ -1,10 +1,20 @@
 import { Run, RunFailure, type RunState } from "../../../../../domain/entities/run";
+import { QuotaWait } from "../../../../../domain/entities/quota-wait";
 import type { Event } from "../../../../../domain/entities/event";
 
 interface RunFailureDto {
   readonly errorName: string;
   readonly message: string;
   readonly stack: string | null;
+}
+
+interface QuotaWaitDto {
+  readonly resumeAt: string;
+  readonly resetAt: string | null;
+  readonly since: string;
+  readonly attempts: number;
+  readonly providerId: string;
+  readonly message: string;
 }
 
 export class RunV1 {
@@ -18,6 +28,7 @@ export class RunV1 {
     public readonly failure: RunFailure | null,
     public readonly startedAt: string | null = null,
     public readonly finishedAt: string | null = null,
+    public readonly quotaWait: QuotaWait | null = null,
   ) {}
 
   public toDomain(event: Event<unknown>): Run<unknown> {
@@ -29,6 +40,7 @@ export class RunV1 {
       this.failure,
       this.startedAt === null ? null : new Date(this.startedAt),
       this.finishedAt === null ? null : new Date(this.finishedAt),
+      this.quotaWait,
     );
   }
 
@@ -41,6 +53,7 @@ export class RunV1 {
       run.failure,
       run.startedAt === null ? null : run.startedAt.toISOString(),
       run.finishedAt === null ? null : run.finishedAt.toISOString(),
+      run.quotaWait,
     );
   }
 }
@@ -63,4 +76,34 @@ export function deserializeRunFailure(serialized: string | null): RunFailure | n
   }
   const parsed = JSON.parse(serialized) as RunFailureDto;
   return new RunFailure(parsed.errorName, parsed.message, parsed.stack);
+}
+
+export function serializeQuotaWait(quotaWait: QuotaWait | null): string | null {
+  if (quotaWait === null) {
+    return null;
+  }
+  const dto: QuotaWaitDto = {
+    resumeAt: quotaWait.resumeAt.toISOString(),
+    resetAt: quotaWait.resetAt === null ? null : quotaWait.resetAt.toISOString(),
+    since: quotaWait.since.toISOString(),
+    attempts: quotaWait.attempts,
+    providerId: quotaWait.providerId,
+    message: quotaWait.message,
+  };
+  return JSON.stringify(dto);
+}
+
+export function deserializeQuotaWait(serialized: string | null): QuotaWait | null {
+  if (serialized === null) {
+    return null;
+  }
+  const parsed = JSON.parse(serialized) as QuotaWaitDto;
+  return new QuotaWait(
+    new Date(parsed.resumeAt),
+    parsed.resetAt === null ? null : new Date(parsed.resetAt),
+    new Date(parsed.since),
+    parsed.attempts,
+    parsed.providerId,
+    parsed.message,
+  );
 }

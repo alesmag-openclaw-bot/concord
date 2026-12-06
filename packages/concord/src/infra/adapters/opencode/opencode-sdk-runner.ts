@@ -21,7 +21,13 @@ import {
   ModelStreamStalledError,
   type StallAbortTarget,
 } from "./session-stall-watchdog";
-import { UnexpectedStateError, WorktreeVanishedError } from "../../../domain/exceptions/errors";
+import {
+  UnexpectedStateError,
+  WorktreeVanishedError,
+  ModelQuotaExhaustedError,
+} from "../../../domain/exceptions/errors";
+import type { ModelQuotaSchedule } from "../../../domain/ports/out/model-quota-schedule";
+import { ProviderModelQuotaSchedule } from "../scheduling/provider-model-quota-schedule";
 import {
   PathBinaryResolver,
   robustSpawnEnv,
@@ -88,6 +94,21 @@ export const MAX_STRUCTURED_OUTPUT_NUDGES = 5;
 // routinely completes in well under a second on a healthy host.
 export const MAX_SESSION_CREATE_ATTEMPTS = 6;
 export const SESSION_CREATE_RETRY_DELAY_MS = 1_000;
+
+// The type OpenCode gives a turn the model provider ended on its exhausted
+// quota. OpenCode classifies a provider's refusal itself and the same way
+// for every provider, so this type is what recognizes one; the message
+// beside it is the provider's own words and differs per provider.
+const PROVIDER_QUOTA_ERROR_TYPE = "provider.quota";
+
+// How long to wait before trying again when a provider refused for quota
+// without saying when its quota returns: no reset time in its message and
+// no grammar that reads one. A try costs little — the next provider request
+// is refused at once — so the interval is short enough to notice a quota
+// that returns sooner than any window the engine could guess at, and long
+// enough that a quota away for hours is not asked about constantly. How
+// long a run may wait in total is the dispatcher's bound, not this one.
+export const DEFAULT_QUOTA_RETRY_INTERVAL_MS = 5 * 60_000;
 // Body of the follow-up prompt; the output contract (schema block) is appended
 // by withStructuredOutputInstruction so the required format stays in context.
 const STRUCTURED_OUTPUT_NUDGE_BODY = [
@@ -293,7 +314,10 @@ const SSE_RECONNECT_MAX_DELAY_MS = 30_000;
 export class HttpApiV2OpencodeClientFactory implements OpencodeClientFactory {
   private fetchPromise: Promise<LongLivedFetch> | null = null;
 
-  public constructor(private readonly backgroundWorkPollMs: number = BACKGROUND_WORK_POLL_MS) {}
+  public constructor(
+    private readonly backgroundWorkPollMs: number = BACKGROUND_WORK_POLL_MS,
+    private readonly quotaSchedule: ModelQuotaSchedule = new ProviderModelQuotaSchedule(),
+  ) {}
 
   public async create(baseUrl: string, auth: OpencodeServerAuth, backgroundWork?: BackgroundWorkObserver): Promise<OpencodePromptClient> {
     const fetchFn = await this.longLivedFetch();
@@ -304,10 +328,11 @@ export class HttpApiV2OpencodeClientFactory implements OpencodeClientFactory {
       fetchFn,
       backgroundWork ?? NO_OP_BACKGROUND_WORK,
       this.backgroundWorkPollMs,
+      this.quotaSchedule,
     );
     return {
       createSession: (directory, options) => api.createSession(directory, options),
-      prompt: (sessionId, promptText, options, schema, signal) => api.prompt(sessionId, promptText, schema, signal),
+      prompt: (sessionId, promptText, options, schema, signal) => api.prompt(sessionId, promptText, options, schema, signal),
       interrupt: (sessionId) => api.interrupt(sessionId),
       subscribeEvents: (directory) => api.subscribeEvents(directory),
     };
@@ -346,6 +371,7 @@ export class V2HttpApi {
     private readonly fetchFn: LongLivedFetch,
     private readonly backgroundWork: BackgroundWorkObserver,
     private readonly backgroundWorkPollMs: number,
+    private readonly quotaSchedule: ModelQuotaSchedule = new ProviderModelQuotaSchedule(),
   ) {}
 
   public async createSession(directory: string, options: OpencodeRunnerOptions): Promise<string> {
@@ -361,6 +387,7 @@ export class V2HttpApi {
   public async prompt(
     sessionId: string,
     promptText: string,
+    options: OpencodeRunnerOptions,
     schema: object | undefined,
     signal: AbortSignal | undefined,
   ): Promise<unknown> {
@@ -385,6 +412,7 @@ export class V2HttpApi {
         pollMs: this.backgroundWorkPollMs,
       });
       const payload = await this.request("GET", `/api/session/${sessionId}/message`, undefined, signal);
+      this.assertQuotaAvailable(payload, options);
       return (payload as { data?: unknown }).data;
     };
     if (schema === undefined) {
@@ -400,6 +428,26 @@ export class V2HttpApi {
 
   public async interrupt(sessionId: string): Promise<void> {
     await this.request("POST", `/api/session/${sessionId}/interrupt`, undefined, undefined);
+  }
+
+  // A turn the provider ended on its exhausted quota is reported as the
+  // ModelQuotaExhaustedError the run dispatcher parks the run for, never as
+  // a failure of the work: the same request succeeds once the quota returns.
+  // When to try again is what the schedule reads off the refusal, and
+  // periodically when it reads nothing.
+  private assertQuotaAvailable(messagesPayload: unknown, options: OpencodeRunnerOptions): void {
+    const refusal = providerQuotaRefusalOf(messagesPayload);
+    if (refusal === null) {
+      return;
+    }
+    const providerId = splitModelId(options.modelId).providerID;
+    const now = new Date();
+    const resetAt = this.quotaSchedule.nextAttempt(
+      { providerId, message: refusal.message, retryAfterMs: refusal.retryAfterMs },
+      now,
+    );
+    const resumeAt = resetAt ?? new Date(now.getTime() + DEFAULT_QUOTA_RETRY_INTERVAL_MS);
+    throw new ModelQuotaExhaustedError(resumeAt, resetAt, providerId, refusal.message);
   }
 
   // Resolves once the session's agent is not running in the server: at once
@@ -1132,6 +1180,20 @@ export class OpencodeSdkRunner implements OpencodeRunner {
           await abortableDelay(MODEL_STALL_RETRY_DELAY_MS, signal);
           continue;
         }
+        // The provider's quota is exhausted until a time the error carries.
+        // Re-sending the prompt now would only be refused again, so the
+        // attempt ends with the error as it is: the run, not this attempt,
+        // waits for the quota and is started again once it returns.
+        if (cause instanceof ModelQuotaExhaustedError) {
+          this.logger.warn("opencode-runner", "model provider quota exhausted; ending the prompt attempt", {
+            runId: options.runId,
+            consumerId: options.consumerId,
+            providerId: cause.providerId,
+            resumeAt: cause.resumeAt.toISOString(),
+            error: cause.providerMessage,
+          });
+          throw cause;
+        }
         if (signal.aborted || !isRetryablePromptFailure(cause, signal)) {
           throw enrichPromptFailure(cause, server, this.logger);
         }
@@ -1524,6 +1586,34 @@ export function extractPromptResult(messages: unknown, structured: boolean): unk
   return outcome.text;
 }
 
+// The provider's quota refusal a message list ended on, or null when the
+// turn ended any other way. OpenCode marks the errored turn on its final
+// assistant message; the error's type is OpenCode's own classification of
+// the provider's refusal and the message is the provider's words.
+export function providerQuotaRefusalOf(messagesPayload: unknown): { readonly message: string; readonly retryAfterMs: number | null } | null {
+  const data = (messagesPayload as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data)) {
+    return null;
+  }
+  const finalMessage = data.find(isAssistantMessage);
+  if (finalMessage === undefined) {
+    return null;
+  }
+  const error = finalMessage.error;
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  const refusal = error as { type?: unknown; message?: unknown; retryAfterMs?: unknown };
+  if (refusal.type !== PROVIDER_QUOTA_ERROR_TYPE) {
+    return null;
+  }
+  return {
+    message: typeof refusal.message === "string" ? refusal.message : describeJson(error),
+    retryAfterMs:
+      typeof refusal.retryAfterMs === "number" && Number.isFinite(refusal.retryAfterMs) ? refusal.retryAfterMs : null,
+  };
+}
+
 // A single prompt turn, as driven by V2HttpApi.prompt: send the prompt text,
 // wait until the session is quiescent (the agent idle and no background work
 // left that would resume it), and return the session's message list (newest
@@ -1742,8 +1832,9 @@ function enrichPromptFailure(cause: unknown, server: OpencodeServerHandle, logge
   // dispatcher classifies them by error name to record the sentinel failure
   // and drive the bounded re-dispatch. Replacing them with a generic
   // UnexpectedStateError here would bury the signature when the server has
-  // diagnostics output.
-  if (cause instanceof ModelStreamStalledError) {
+  // diagnostics output. The same holds for an exhausted provider quota,
+  // whose error carries when to try again.
+  if (cause instanceof ModelStreamStalledError || cause instanceof ModelQuotaExhaustedError) {
     return cause;
   }
   const output = server.diagnostics().trim();

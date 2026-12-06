@@ -1,5 +1,6 @@
 import type { PeakSchedule } from "../../../domain/ports/out/peak-schedule";
 import type { PeakHours } from "../../../domain/peak-hours";
+import { instantOfZonedWallClock } from "./zoned-wall-clock";
 
 interface WallClock {
   readonly hour: number;
@@ -67,11 +68,7 @@ export class IntlPeakSchedule implements PeakSchedule {
 
   private wallClockToInstant(reference: Date, timezone: string, wall: WallClock): Date {
     const ymd = this.yearMonthDayInTimezone(reference, timezone);
-    const guessUtc = Date.UTC(ymd.year, ymd.month - 1, ymd.day, wall.hour, wall.minute, 0, 0);
-    const offsetFirst = this.offsetForInstant(guessUtc, timezone);
-    const correctedFirst = guessUtc - offsetFirst * MS_PER_MINUTE;
-    const offsetSecond = this.offsetForInstant(correctedFirst, timezone);
-    return new Date(correctedFirst + (offsetSecond - offsetFirst) * MS_PER_MINUTE);
+    return instantOfZonedWallClock({ ...ymd, hour: wall.hour, minute: wall.minute, second: 0 }, timezone);
   }
 
   private yearMonthDayInTimezone(now: Date, timezone: string): { readonly year: number; readonly month: number; readonly day: number } {
@@ -88,19 +85,8 @@ export class IntlPeakSchedule implements PeakSchedule {
     const day = Number(parts.find((part) => part.type === "day")?.value ?? "1");
     return { year, month, day };
   }
-
-  private offsetForInstant(instantMs: number, timezone: string): number {
-    const formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
-      timeZoneName: "shortOffset",
-    });
-    const parts = formatter.formatToParts(new Date(instantMs));
-    const offsetPart = parts.find((part) => part.type === "timeZoneName")?.value ?? "GMT";
-    return parseOffset(offsetPart);
-  }
 }
 
-const MS_PER_MINUTE = 60_000;
 const MS_PER_DAY = 24 * 60 * 60_000;
 
 // A window that makes some part of the day peak: configured, and not a
@@ -126,15 +112,4 @@ function parseHHMMToWallClock(value: string): WallClock {
     return { hour: 0, minute: 0 };
   }
   return { hour: Number(match[1]), minute: Number(match[2]) };
-}
-
-function parseOffset(value: string): number {
-  const match = /^(?:GMT|UTC)?([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(value);
-  if (match === null) {
-    return 0;
-  }
-  const sign = match[1] === "+" ? 1 : -1;
-  const hours = Number(match[2]);
-  const minutes = match[3] !== undefined ? Number(match[3]) : 0;
-  return sign * (hours * 60 + minutes);
 }

@@ -29,6 +29,12 @@ export class RestartRunInteractor implements RestartRun {
     if (!enabled) {
       throw new ConsumerDisabledError(consumer.consumerId);
     }
+    // A run parked for quota would wake by itself and do the work a second
+    // time next to the fresh run. The restart retires it: the fresh run takes
+    // the work over now, whether that is to run or to park in its turn.
+    if (source.state === "WAIT_FOR_QUOTA") {
+      await this.runDispatcher.abortParked(source);
+    }
     return this.runDispatcher.dispatchDetached(source.event, consumer);
   }
 }

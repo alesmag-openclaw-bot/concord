@@ -5,7 +5,7 @@ import { createServer as createHttpServer } from "http";
 import { createServer } from "net";
 import path from "path";
 
-import { OpencodeSdkRunner, ChildProcessOpencodeSpawner, HealthProbeRecorder, probeHealth, buildSessionCreateBody, withStructuredOutputInstruction, extractStructuredOutput, extractPromptResult, extractJsonFromText, parseSseFrame, isRetryablePromptFailure, retryDelayMs, promptWithStructuredOutputNudges, createSessionWithRetry, isServiceStartingFailure, awaitSessionQuiescence, V2HttpApi, BACKGROUND_WORK_POLL_MS, interruptSessionThenKill, SERVER_INTERRUPT_TIMEOUT_MS } from "../src/infra/adapters/opencode/opencode-sdk-runner";
+import { OpencodeSdkRunner, ChildProcessOpencodeSpawner, HealthProbeRecorder, probeHealth, buildSessionCreateBody, withStructuredOutputInstruction, extractStructuredOutput, extractPromptResult, extractJsonFromText, parseSseFrame, isRetryablePromptFailure, retryDelayMs, promptWithStructuredOutputNudges, createSessionWithRetry, isServiceStartingFailure, awaitSessionQuiescence, V2HttpApi, BACKGROUND_WORK_POLL_MS, DEFAULT_QUOTA_RETRY_INTERVAL_MS, providerQuotaRefusalOf, interruptSessionThenKill, SERVER_INTERRUPT_TIMEOUT_MS } from "../src/infra/adapters/opencode/opencode-sdk-runner";
 import { noopLogger } from "../src/domain/ports/out/logger";
 import type {
   OpencodeServerSpawner,
@@ -23,7 +23,7 @@ import type {
 } from "../src/infra/adapters/opencode/opencode-sdk-runner";
 import type { BinaryResolver } from "../src/infra/adapters/system/binary-resolver";
 import type { OpencodeRunnerOptions } from "../src/domain/ports/out/opencode-runner";
-import { UnexpectedStateError } from "../src/domain/exceptions/errors";
+import { ModelQuotaExhaustedError, UnexpectedStateError } from "../src/domain/exceptions/errors";
 import type { RunMcpBackend, RunMcpBackendFactory } from "../src/infra/adapters/opencode/run-input-mcp-server";
 import type { RequestRunInput } from "../src/domain/ports/in/request-run-input";
 import type { RecordRunUpdate } from "../src/domain/ports/in/record-run-update";
@@ -1844,7 +1844,7 @@ interface ScriptedServer {
 
 // A scripted stand-in for the OpenCode HTTP API: records the sequence of
 // requests the client makes and answers each route the client drives.
-function startScriptedOpencodeServer(script: { readonly pendingJobPolls: number; readonly jobPayload?: unknown }): Promise<ScriptedServer> {
+function startScriptedOpencodeServer(script: { readonly pendingJobPolls: number; readonly jobPayload?: unknown; readonly finalAssistant?: unknown }): Promise<ScriptedServer> {
   const requests: string[] = [];
   let jobPolls = 0;
   const assistant = (text: string): unknown => ({ type: "assistant", content: [{ type: "text", text }] });
@@ -1885,7 +1885,11 @@ function startScriptedOpencodeServer(script: { readonly pendingJobPolls: number;
     }
     if (req.method === "GET" && url === "/api/session/ses_1/message") {
       requests.push("messages");
-      return respond(200, { data: [assistant('{"ok":true}'), assistant("running the suite in the background")] });
+      return respond(
+        200,
+        // The scripted server's final turn, or the default pair of a completed turn.
+        { data: script.finalAssistant === undefined ? [assistant('{"ok":true}'), assistant("running the suite in the background")] : script.finalAssistant },
+      );
     }
     return respond(404, { error: `unexpected request ${req.method} ${url}` });
   });
@@ -1902,6 +1906,9 @@ function startScriptedOpencodeServer(script: { readonly pendingJobPolls: number;
 
 const SERVER_PASSWORD = "secret";
 const AUTHORIZATION = `Basic ${Buffer.from(`opencode:${SERVER_PASSWORD}`).toString("base64")}`;
+// The options of every scripted-server prompt: a provider-less model, so a
+// quota refusal in those turns states no reset the schedule could read.
+const PROMPT_OPTIONS: OpencodeRunnerOptions = { agentId: "build", modelId: "model", runId: "run-1", consumerId: "c-1", maxInputRounds: 0 };
 
 describe("V2HttpApi prompt quiescence", () => {
   // The real client over the global fetch against the scripted server. The
@@ -1920,7 +1927,7 @@ describe("V2HttpApi prompt quiescence", () => {
     try {
       const observer = new RecordingBackgroundWork();
       const client = clientFor(server, observer);
-      const output = await client.prompt("ses_1", "do it", undefined, undefined);
+      const output = await client.prompt("ses_1", "do it", PROMPT_OPTIONS, undefined, undefined);
       expect(output).toBe('{"ok":true}');
       expect(server.requests).toEqual([
         "prompt",
@@ -1940,7 +1947,7 @@ describe("V2HttpApi prompt quiescence", () => {
     const server = await startScriptedOpencodeServer({ pendingJobPolls: 1 });
     try {
       const client = clientFor(server, new RecordingBackgroundWork());
-      const output = await client.prompt("ses_1", "do it", { type: "object" }, undefined);
+      const output = await client.prompt("ses_1", "do it", PROMPT_OPTIONS, { type: "object" }, undefined);
       expect(output).toEqual({ ok: true });
       // exactly one prompt: the JSON arrived in a turn a completion notification
       // started, so the nudge fallback never fired
@@ -1955,7 +1962,7 @@ describe("V2HttpApi prompt quiescence", () => {
     try {
       const observer = new RecordingBackgroundWork();
       const client = clientFor(server, observer);
-      await client.prompt("ses_1", "do it", undefined, undefined);
+      await client.prompt("ses_1", "do it", PROMPT_OPTIONS, undefined, undefined);
       expect(server.requests).toEqual(["prompt", "wait", "jobs:none", "inbox", "wait", "jobs:none", "inbox", "messages"]);
       expect(observer.events).toEqual(["ended"]);
     } finally {
@@ -1967,7 +1974,7 @@ describe("V2HttpApi prompt quiescence", () => {
     const server = await startScriptedOpencodeServer({ pendingJobPolls: 0, jobPayload: { jobs: [] } });
     try {
       const client = clientFor(server, new RecordingBackgroundWork());
-      await expect(client.prompt("ses_1", "do it", undefined, undefined)).rejects.toThrow(/no data array/);
+      await expect(client.prompt("ses_1", "do it", PROMPT_OPTIONS, undefined, undefined)).rejects.toThrow(/no data array/);
       expect(server.requests).not.toContain("messages");
     } finally {
       await server.close();
@@ -1979,7 +1986,7 @@ describe("V2HttpApi prompt quiescence", () => {
     try {
       const client = clientFor(server, new RecordingBackgroundWork());
       const controller = new AbortController();
-      const outcome = client.prompt("ses_1", "do it", undefined, controller.signal);
+      const outcome = client.prompt("ses_1", "do it", PROMPT_OPTIONS, undefined, controller.signal);
       setTimeout(() => controller.abort(new Error("run aborted")), 30);
       await expect(outcome).rejects.toThrow();
       expect(server.requests).not.toContain("messages");
@@ -2262,5 +2269,233 @@ describe("interruptSessionThenKill", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+
+// A turn the model provider ended on its exhausted quota, as OpenCode
+// reports it on the final assistant message: the type is OpenCode's own
+// classification, the message is the provider's words.
+function quotaErroredTurn(message: string, extra: Record<string, unknown> = {}): unknown {
+  return [
+    {
+      type: "assistant",
+      error: { type: "provider.quota", message, status: 429, response: { body: "{\"error\":{\"code\":\"1308\"}}" }, ...extra },
+    },
+  ];
+}
+
+// The instant as a clock in Singapore shows it, to the second.
+function singaporeWallClock(instant: Date): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Singapore",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(instant);
+  const field = (type: string): string => parts.find((part) => part.type === type)?.value ?? "00";
+  return `${field("year")}-${field("month")}-${field("day")} ${field("hour")}:${field("minute")}:${field("second")}`;
+}
+
+// Sends one prompt against the scripted server and returns what it threw.
+async function rejectionOf(server: ScriptedServer, options: OpencodeRunnerOptions, schema?: object): Promise<unknown> {
+  const client = new V2HttpApi(server.baseUrl, AUTHORIZATION, globalFetch(), new RecordingBackgroundWork(), 5);
+  try {
+    await client.prompt("ses_1", "do it", options, schema, undefined);
+  } catch (cause) {
+    return cause;
+  }
+  throw new Error("the prompt was expected to be refused for quota");
+}
+
+function globalFetch(): LongLivedFetch {
+  return ((request: { url: string; method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }) =>
+    fetch(request.url, { method: request.method, headers: request.headers, body: request.body, signal: request.signal })) as LongLivedFetch;
+}
+
+describe("V2HttpApi provider quota", () => {
+  it("reports a turn the provider ended on its quota as the error a run is parked for", async () => {
+    // Two hours ahead, on the second, so the instant survives the message.
+    const resetAt = new Date(Math.ceil(Date.now() / 1000) * 1000 + 2 * 3_600_000);
+    const message = `Usage limit reached for 5 hour. Your limit will reset at ${singaporeWallClock(resetAt)}`;
+    const server = await startScriptedOpencodeServer({ pendingJobPolls: 0, finalAssistant: quotaErroredTurn(message) });
+    try {
+      const thrown = await rejectionOf(server, { ...PROMPT_OPTIONS, modelId: "zai-coding-plan/glm-5.4" });
+      expect(thrown).toBeInstanceOf(ModelQuotaExhaustedError);
+      const quota = thrown as ModelQuotaExhaustedError;
+      expect(quota.resumeAt).toEqual(resetAt);
+      expect(quota.providerId).toBe("zai-coding-plan");
+      expect(quota.providerMessage).toBe(message);
+      expect(quota.resetAt).toEqual(resetAt);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("sends the prompt once: a refusal for quota is left to the run, not retried in the attempt", async () => {
+    const server = await startScriptedOpencodeServer({
+      pendingJobPolls: 0,
+      finalAssistant: quotaErroredTurn("Usage limit reached for 5 hour. Your limit will reset at 2099-01-01 06:14:06"),
+    });
+    try {
+      await rejectionOf(server, { ...PROMPT_OPTIONS, modelId: "zai-coding-plan/glm-5.4" });
+      expect(server.requests).toEqual(["prompt", "wait", "jobs:none", "inbox", "wait", "jobs:none", "inbox", "messages"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("reports the refusal on a structured prompt too, without a follow-up prompt", async () => {
+    const server = await startScriptedOpencodeServer({
+      pendingJobPolls: 0,
+      finalAssistant: quotaErroredTurn("Usage limit reached for 5 hour. Your limit will reset at 2099-01-01 06:14:06"),
+    });
+    try {
+      const thrown = await rejectionOf(server, { ...PROMPT_OPTIONS, modelId: "zai-coding-plan/glm-5.4" }, { type: "object" });
+      expect(thrown).toBeInstanceOf(ModelQuotaExhaustedError);
+      expect(server.requests.filter((entry) => entry === "prompt")).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("waits the retry interval when the provider states no reset time", async () => {
+    const server = await startScriptedOpencodeServer({
+      pendingJobPolls: 0,
+      finalAssistant: quotaErroredTurn("You exceeded your current quota, please check your plan and billing details."),
+    });
+    try {
+      const before = Date.now();
+      const thrown = await rejectionOf(server, { ...PROMPT_OPTIONS, modelId: "openai/gpt-4o" });
+      const after = Date.now();
+      expect(thrown).toBeInstanceOf(ModelQuotaExhaustedError);
+      const resumeAt = (thrown as ModelQuotaExhaustedError).resumeAt.getTime();
+      expect(resumeAt).toBeGreaterThanOrEqual(before + DEFAULT_QUOTA_RETRY_INTERVAL_MS);
+      expect(resumeAt).toBeLessThanOrEqual(after + DEFAULT_QUOTA_RETRY_INTERVAL_MS);
+      // Nothing was stated: the wait is a periodic retry, not a reset the provider named.
+      expect((thrown as ModelQuotaExhaustedError).resetAt).toBeNull();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("waits the delay the provider stated, when it stated one", async () => {
+    const server = await startScriptedOpencodeServer({
+      pendingJobPolls: 0,
+      finalAssistant: quotaErroredTurn("rate limited", { retryAfterMs: 90_000 }),
+    });
+    try {
+      const before = Date.now();
+      const thrown = await rejectionOf(server, { ...PROMPT_OPTIONS, modelId: "anthropic/claude-sonnet-4-5" });
+      const quota = thrown as ModelQuotaExhaustedError;
+      expect(quota.resumeAt.getTime()).toBeGreaterThanOrEqual(before + 90_000);
+      expect(quota.resetAt).toEqual(quota.resumeAt);
+      const resumeAt = quota.resumeAt.getTime();
+      expect(resumeAt).toBeGreaterThanOrEqual(before + 90_000);
+      expect(resumeAt).toBeLessThanOrEqual(Date.now() + 90_000);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("still reports a turn that ended on another provider error as it always did", async () => {
+    const server = await startScriptedOpencodeServer({
+      pendingJobPolls: 0,
+      finalAssistant: [{ type: "assistant", error: { type: "provider.auth", message: "invalid api key" } }],
+    });
+    try {
+      const thrown = await rejectionOf(server, PROMPT_OPTIONS);
+      expect(thrown).toBeInstanceOf(UnexpectedStateError);
+      expect(thrown).not.toBeInstanceOf(ModelQuotaExhaustedError);
+      expect((thrown as Error).message).toMatch(/opencode assistant turn failed: .*provider\.auth/);
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe("providerQuotaRefusalOf", () => {
+  const messageList = (finalAssistant: unknown): unknown => ({ data: [finalAssistant] });
+
+  it("reads the provider's words and stated delay off the final assistant message", () => {
+    expect(providerQuotaRefusalOf(messageList({ type: "assistant", error: { type: "provider.quota", message: "limit", retryAfterMs: 5_000 } }))).toEqual({
+      message: "limit",
+      retryAfterMs: 5_000,
+    });
+    expect(providerQuotaRefusalOf(messageList({ type: "assistant", error: { type: "provider.quota", message: "limit" } }))).toEqual({
+      message: "limit",
+      retryAfterMs: null,
+    });
+  });
+
+  it("returns null for a turn that ended any other way", () => {
+    expect(providerQuotaRefusalOf(messageList({ type: "assistant" }))).toBeNull();
+    expect(providerQuotaRefusalOf(messageList({ type: "assistant", error: { type: "provider.rate-limit", message: "slow down" } }))).toBeNull();
+    expect(providerQuotaRefusalOf(messageList({ type: "assistant", error: "provider.quota" }))).toBeNull();
+    expect(providerQuotaRefusalOf(messageList({ type: "user", error: { type: "provider.quota", message: "limit" } }))).toBeNull();
+    expect(providerQuotaRefusalOf({ data: [] })).toBeNull();
+    expect(providerQuotaRefusalOf({ data: { not: "a list" } })).toBeNull();
+    expect(providerQuotaRefusalOf(undefined)).toBeNull();
+  });
+
+  it("reads only the final assistant message", () => {
+    const list = { data: [{ type: "assistant", content: [{ type: "text", text: "done" }] }, { type: "assistant", error: { type: "provider.quota", message: "older" } }] };
+    expect(providerQuotaRefusalOf(list)).toBeNull();
+  });
+});
+
+describe("OpencodeSdkRunner hands an exhausted provider quota up to the run", () => {
+  // The shutdown trail of the fake server handle and client, as in the
+  // session-interrupt tests above.
+  function build(port: number): { runner: OpencodeSdkRunner; trail: string[]; handle: RecordingHandle; client: FakePromptClient } {
+    const trail: string[] = [];
+    const handle = new RecordingHandle(port);
+    const kill = handle.kill.bind(handle);
+    handle.kill = () => {
+      trail.push("kill");
+      kill();
+    };
+    const client = new FakePromptClient(undefined);
+    client.interrupt = async (sessionId: string) => {
+      trail.push(`interrupt:${sessionId}`);
+    };
+    const runner = new OpencodeSdkRunner(new FakeSpawner(handle), new FakeClientFactory(client), () => port);
+    return { runner, trail, handle, client };
+  }
+
+  const options: OpencodeRunnerOptions = { agentId: "build", modelId: "zai-coding-plan/glm-5.4", runId: "run-1", consumerId: "c-1", maxInputRounds: 0 };
+  const quota = new ModelQuotaExhaustedError(
+    new Date("2026-12-05T22:14:06.000Z"),
+    new Date("2026-12-05T22:14:06.000Z"),
+    "zai-coding-plan",
+    "Usage limit reached for 5 hour.",
+  );
+
+  it("ends the attempt with the error itself, beside whatever the server printed", async () => {
+    const { runner, handle, client } = build(44120);
+    // Server output would otherwise wrap the cause in a generic error.
+    handle.diagnosticsOutput = "server listening on http://127.0.0.1:44120";
+    client.prompt = async () => {
+      throw quota;
+    };
+
+    await expect(runner.run("/wt", "x", options)).rejects.toBe(quota);
+  });
+
+  it("does not retry the prompt, and still ends the session before the server", async () => {
+    const { runner, trail, client } = build(44121);
+    const recordedPrompt = client.prompt.bind(client);
+    client.prompt = async (...args: Parameters<typeof recordedPrompt>) => {
+      await recordedPrompt(...args);
+      throw quota;
+    };
+
+    await expect(runner.run("/wt", "x", options, new AbortController().signal)).rejects.toBe(quota);
+    expect(client.calls).toHaveLength(1);
+    expect(trail).toEqual(["interrupt:session-fake", "kill"]);
   });
 });

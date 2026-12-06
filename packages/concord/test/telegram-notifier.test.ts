@@ -10,6 +10,7 @@ import type { ConsumerConfigValues, ConsumerConfigSecrets } from "../src/domain/
 import type { ConsumerConfigResolver } from "../src/domain/ports/out/consumer-config-resolver";
 import type { ConsumerSecretResolver } from "../src/domain/ports/out/consumer-secret-resolver";
 import { RUN_INPUT_REQUESTED, type RunInputRequestedPayload } from "../src/domain/events/run-input-event";
+import { RUN_QUOTA_WAIT, type RunQuotaWaitPayload } from "../src/domain/events/run-quota-wait-event";
 
 import { TelegramNotifierRule } from "../src/infra/adapters/consumers/telegram/telegram-notifier-rule";
 import { TelegramNotifierHandler } from "../src/infra/adapters/consumers/telegram/telegram-notifier-handler";
@@ -109,10 +110,31 @@ function event(type: string): EventType<unknown> {
   return new Event<unknown>("id", "p", "p", new Date(), type, {});
 }
 
+// A run parking for the quota of its model provider, as the engine announces it.
+function quotaWaitPayload(overrides: Partial<RunQuotaWaitPayload> = {}): RunQuotaWaitPayload {
+  return {
+    runId: "run-42",
+    consumerId: "pr-rework",
+    resumeAt: "2026-12-05T22:14:06.000Z",
+    resetAt: "2026-12-05T22:14:06.000Z",
+    since: "2026-12-05T20:18:11.960Z",
+    attempts: 1,
+    providerId: "zai-coding-plan",
+    message: "Usage limit reached for 5 hour. Your limit will reset at 2026-12-06 06:14:06",
+    ...overrides,
+  };
+}
+
+function runForEvent(type: string, payload: unknown): Run<unknown> {
+  const event = new Event<unknown>("evt-1", "p-1", "pevt-1", new Date("2026-12-05T20:18:11.960Z"), type, payload);
+  return new Run<unknown>("run-1", event, TELEGRAM_NOTIFIER_CONSUMER_ID);
+}
+
 const DEFAULT_CONFIG: ConsumerConfigValues = {
   chatId: "-1001234567890",
   uiBaseUrl: "http://localhost:5173",
   notifyRunInputRequested: "true",
+  notifyRunQuotaWait: "true",
 };
 
 const DEFAULT_SECRETS: ConsumerConfigSecrets = {
@@ -138,6 +160,10 @@ describe("TelegramNotifierRule", () => {
 
   it("matches run.input_requested", () => {
     expect(rule.decide(event(RUN_INPUT_REQUESTED))).toBe(true);
+  });
+
+  it("matches run.quota_wait", () => {
+    expect(rule.decide(event(RUN_QUOTA_WAIT))).toBe(true);
   });
 
   it("does not match pr.opened", () => {
@@ -167,6 +193,59 @@ describe("TelegramNotifierHandler", () => {
     expect(call.chatId).toBe("-1001234567890");
     expect(call.parseMode).toBe("HTML");
     expect(call.text).toBe('<b>worker-b</b> needs input: <a href="http://localhost:5173/runs/abc-123">open run</a>');
+  });
+
+  it("announces a run parking for provider quota with until when it waits", async () => {
+    const client = new RecordingTelegramClient();
+    const handler = buildHandler(client);
+
+    const result = await handler.handle(runForEvent(RUN_QUOTA_WAIT, quotaWaitPayload()), new AbortController().signal);
+
+    expect(result.ok).toBe(true);
+    expect(client.calls).toHaveLength(1);
+    expect(client.calls[0].text).toBe(
+      '<b>pr-rework</b> is waiting for provider quota until 2026-12-05 22:14 UTC: ' +
+        '<i>Usage limit reached for 5 hour. Your limit will reset at 2026-12-06 06:14:06</i> ' +
+        '<a href="http://localhost:5173/runs/run-42">open run</a>',
+    );
+  });
+
+  it("says a run with no stated reset is retrying, and escapes what the provider wrote", async () => {
+    const client = new RecordingTelegramClient();
+    const handler = buildHandler(client);
+
+    const result = await handler.handle(
+      runForEvent(RUN_QUOTA_WAIT, quotaWaitPayload({ resetAt: null, message: "limit <reached> & retry" })),
+      new AbortController().signal,
+    );
+
+    expect(result.ok).toBe(true);
+    expect(client.calls[0].text).toBe(
+      '<b>pr-rework</b> is waiting for provider quota and retrying until it returns: ' +
+        '<i>limit &lt;reached&gt; &amp; retry</i> <a href="http://localhost:5173/runs/run-42">open run</a>',
+    );
+  });
+
+  it("skips a quota wait when notifyRunQuotaWait is false, and still announces input", async () => {
+    const client = new RecordingTelegramClient();
+    const handler = buildHandler(client, { ...DEFAULT_CONFIG, notifyRunQuotaWait: "false" });
+
+    expect((await handler.handle(runForEvent(RUN_QUOTA_WAIT, quotaWaitPayload()), new AbortController().signal)).ok).toBe(true);
+    expect(client.calls).toHaveLength(0);
+
+    const input = await handler.handle(runForEvent(RUN_INPUT_REQUESTED, inputRequestedPayload()), new AbortController().signal);
+    expect(input.ok).toBe(true);
+    expect(client.calls).toHaveLength(1);
+  });
+
+  it("fails loudly for an event it does not announce, rather than sending something made up", async () => {
+    const client = new RecordingTelegramClient();
+    const handler = buildHandler(client);
+
+    const result = await handler.handle(runForEvent("pr.opened", {}), new AbortController().signal);
+
+    expect(result.ok).toBe(false);
+    expect(client.calls).toHaveLength(0);
   });
 
   it("skips when notifyRunInputRequested is false", async () => {
@@ -338,6 +417,12 @@ describe("TelegramNotifierConsumer", () => {
     expect(registered.configSchema).toBe(TELEGRAM_NOTIFIER_CONFIG_SCHEMA);
     expect(registered.secretSchema).toBe(TELEGRAM_NOTIFIER_SECRET);
     expect(registered.rule.decide(event(RUN_INPUT_REQUESTED))).toBe(true);
+    expect(registered.rule.decide(event(RUN_QUOTA_WAIT))).toBe(true);
     expect(registered.rule.decide(event("pr.opened"))).toBe(false);
+  });
+
+  it("gives each kind of announcement its own switch in the config schema", () => {
+    const keys = TELEGRAM_NOTIFIER_CONFIG_SCHEMA.map((parameter) => parameter.key);
+    expect(keys).toEqual(["chatId", "uiBaseUrl", "notifyRunInputRequested", "notifyRunQuotaWait"]);
   });
 });

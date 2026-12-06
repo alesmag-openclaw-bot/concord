@@ -1,5 +1,6 @@
 import type { Event } from "../../../domain/entities/event";
 import type { Run, RunFailure, RunState } from "../../../domain/entities/run";
+import type { QuotaWait } from "../../../domain/entities/quota-wait";
 import type {
   FieldDefinition,
   FormStatus,
@@ -30,6 +31,21 @@ export interface RunFailureDto {
   readonly stack: string | null;
 }
 
+export interface QuotaWaitDto {
+  /** The instant of the next attempt, as ISO 8601. */
+  readonly resumeAt: string;
+  /** The instant the provider said its quota resets, as ISO 8601, or null
+   * when it said nothing from which one follows. */
+  readonly resetAt: string | null;
+  /** When the run first parked for quota, as ISO 8601. */
+  readonly since: string;
+  readonly attempts: number;
+  /** The provider whose quota is exhausted. */
+  readonly providerId: string;
+  /** The provider's message, verbatim. */
+  readonly message: string;
+}
+
 export interface RunDto {
   readonly id: string;
   readonly consumerId: string;
@@ -37,6 +53,10 @@ export interface RunDto {
   readonly failure: RunFailureDto | null;
   readonly startedAt: string | null;
   readonly finishedAt: string | null;
+  /** The run's quota wait, from the first time it parked for quota on (see
+   * QuotaWait); null for a run that never parked for quota. Whether the run
+   * is waiting right now is `state`. */
+  readonly quotaWait: QuotaWaitDto | null;
   readonly event: EventDto;
 }
 
@@ -220,7 +240,22 @@ export function toRunDto(run: Run<unknown>): RunDto {
     failure: toRunFailureDto(run.failure),
     startedAt: run.startedAt === null ? null : run.startedAt.toISOString(),
     finishedAt: run.finishedAt === null ? null : run.finishedAt.toISOString(),
+    quotaWait: toQuotaWaitDto(run.quotaWait),
     event: toEventDto(run.event),
+  };
+}
+
+export function toQuotaWaitDto(quotaWait: QuotaWait | null): QuotaWaitDto | null {
+  if (quotaWait === null) {
+    return null;
+  }
+  return {
+    resumeAt: quotaWait.resumeAt.toISOString(),
+    resetAt: quotaWait.resetAt === null ? null : quotaWait.resetAt.toISOString(),
+    since: quotaWait.since.toISOString(),
+    attempts: quotaWait.attempts,
+    providerId: quotaWait.providerId,
+    message: quotaWait.message,
   };
 }
 

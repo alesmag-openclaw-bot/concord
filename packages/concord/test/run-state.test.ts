@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { Run, RunFailure, type RunState } from "../src/domain/entities/run";
+import { QuotaWait } from "../src/domain/entities/quota-wait";
 import { Event } from "../src/domain/entities/event";
 import { IllegalRunTransitionError } from "../src/domain/exceptions/errors";
 import { RunV1 } from "../src/infra/adapters/stores/sqlite/dto/run-v1";
@@ -271,5 +272,103 @@ describe("Run state machine: SUPERSEDED", () => {
     expect(restored.state).toBe("SUPERSEDED");
     expect(restored.failure).toBeNull();
     expect(restored.finishedAt).toEqual(finished);
+  });
+});
+
+const QUOTA_WAIT = new QuotaWait(
+  new Date("2026-12-05T22:14:06.000Z"),
+  new Date("2026-12-05T22:14:06.000Z"),
+  new Date("2026-12-05T20:18:11.000Z"),
+  1,
+  "zai-coding-plan",
+  "Usage limit reached for 5 hour. Your limit will reset at 2026-12-06 06:14:06",
+);
+
+function runningRun(): Run<unknown> {
+  const run = newRun();
+  run.markRunning(new Date("2026-07-05T12:00:00Z"));
+  return run;
+}
+
+describe("Run state machine: WAIT_FOR_QUOTA", () => {
+  it("markWaitingForQuota transitions from RUNNING and records the wait", () => {
+    const run = runningRun();
+    run.markWaitingForQuota(QUOTA_WAIT);
+    expect(run.state).toBe("WAIT_FOR_QUOTA");
+    expect(run.quotaWait).toBe(QUOTA_WAIT);
+    expect(run.failure).toBeNull();
+    expect(run.finishedAt).toBeNull();
+  });
+
+  it("markWaitingForQuota throws IllegalRunTransitionError from any non-RUNNING state", () => {
+    for (const state of ["NOT_STARTED", "SUCCEEDED", "FAILED", "ABORTED", "TIMED_OUT", "WAIT_FOR_OFFPEAK", "PENDING_INPUT", "SUPERSEDED"] as RunState[]) {
+      const run = newRun(state);
+      expect(() => run.markWaitingForQuota(QUOTA_WAIT)).toThrow(IllegalRunTransitionError);
+    }
+    const parked = runningRun();
+    parked.markWaitingForQuota(QUOTA_WAIT);
+    expect(() => parked.markWaitingForQuota(QUOTA_WAIT)).toThrow(IllegalRunTransitionError);
+  });
+
+  it("markRunning returns the run to RUNNING and keeps the recorded wait and the original start", () => {
+    const run = runningRun();
+    run.markWaitingForQuota(QUOTA_WAIT);
+    const resumedAt = new Date("2026-12-05T22:14:06.000Z");
+    run.markRunning(resumedAt);
+    expect(run.state).toBe("RUNNING");
+    expect(run.quotaWait).toBe(QUOTA_WAIT);
+    expect(run.startedAt).toEqual(new Date("2026-07-05T12:00:00Z"));
+    expect(run.finishedAt).toBeNull();
+  });
+
+  it("markAborted accepts WAIT_FOR_QUOTA as a legal source", () => {
+    const run = runningRun();
+    run.markWaitingForQuota(QUOTA_WAIT);
+    run.markAborted(null);
+    expect(run.state).toBe("ABORTED");
+  });
+
+  it("markFailed accepts WAIT_FOR_QUOTA as a legal source", () => {
+    const run = runningRun();
+    run.markWaitingForQuota(QUOTA_WAIT);
+    const failure = RunFailure.fromError(new Error("consumer gone"));
+    run.markFailed(failure);
+    expect(run.state).toBe("FAILED");
+    expect(run.failure).toBe(failure);
+  });
+
+  it("throws from WAIT_FOR_QUOTA for the transitions that need a handler executing", () => {
+    const failure = RunFailure.fromError(new Error("x"));
+    const timedOut = runningRun();
+    timedOut.markWaitingForQuota(QUOTA_WAIT);
+    expect(() => timedOut.markTimedOut(failure)).toThrow(IllegalRunTransitionError);
+    const succeeded = runningRun();
+    succeeded.markWaitingForQuota(QUOTA_WAIT);
+    expect(() => succeeded.markSucceeded()).toThrow(IllegalRunTransitionError);
+    const pending = runningRun();
+    pending.markWaitingForQuota(QUOTA_WAIT);
+    expect(() => pending.markPendingInput()).toThrow(IllegalRunTransitionError);
+    const superseded = runningRun();
+    superseded.markWaitingForQuota(QUOTA_WAIT);
+    expect(() => superseded.markSuperseded()).toThrow(IllegalRunTransitionError);
+    const offPeak = runningRun();
+    offPeak.markWaitingForQuota(QUOTA_WAIT);
+    expect(() => offPeak.markWaitingForOffPeak()).toThrow(IllegalRunTransitionError);
+  });
+
+  it("RunV1 round-trips a parked run with its wait", () => {
+    const event = new Event<unknown>("evt-1", "p-1", "pevt-1", NOW, "foo", {});
+    const run = new Run<unknown>("run-1", event, "c-1", "RUNNING", null, NOW);
+    run.markWaitingForQuota(QUOTA_WAIT);
+    const restored = RunV1.fromDomain(run).toDomain(event);
+    expect(restored.state).toBe("WAIT_FOR_QUOTA");
+    expect(restored.quotaWait).toEqual(QUOTA_WAIT);
+    expect(restored.quotaWait?.resumeAt).toEqual(QUOTA_WAIT.resumeAt);
+  });
+
+  it("leaves quotaWait null for a run that never parked for quota", () => {
+    expect(newRun("RUNNING").quotaWait).toBeNull();
+    const event = new Event<unknown>("evt-1", "p-1", "pevt-1", NOW, "foo", {});
+    expect(RunV1.fromDomain(newRun("SUCCEEDED")).toDomain(event).quotaWait).toBeNull();
   });
 });

@@ -128,6 +128,78 @@ export class UnexpectedHandlerError extends EventHandlerError {
   }
 }
 
+/**
+ * The model provider refused a request because its quota is exhausted, and
+ * said when it will serve the model again. What ran out is the provider's
+ * allowance for the account, not anything in the work: the same request
+ * succeeds once the quota returns. The RunDispatcher recognizes this
+ * sentinel and parks the run in WAIT_FOR_QUOTA until `resumeAt` instead of
+ * failing it (see QuotaWait).
+ *
+ * Handlers wrap a thrown cause inconsistently — some preserve the error,
+ * some flatten it into a message — so the message is a format the dispatcher
+ * can read back (fromMessage) as well as text an operator can read. Both
+ * stay in step through this class alone: the constructor writes the format,
+ * fromMessage reads it.
+ */
+export class ModelQuotaExhaustedError extends EventHandlerError {
+  public constructor(
+    /** The earliest instant a new attempt is worth making. */
+    public readonly resumeAt: Date,
+    /** The instant the provider said its quota resets, or null when the
+     * provider said nothing from which one follows and the attempt is only
+     * retried periodically. */
+    public readonly resetAt: Date | null,
+    /** The provider whose quota is exhausted, as the consumer's model id
+     * names it before its slash. */
+    public readonly providerId: string,
+    /** The provider's message, verbatim. */
+    public readonly providerMessage: string,
+  ) {
+    super(
+      `opencode provider quota exhausted: next attempt at ${resumeAt.toISOString()}` +
+        (resetAt === null ? "; no reset stated" : `; quota resets at ${resetAt.toISOString()}`) +
+        ` (${encodeProviderId(providerId)}): ${providerMessage}`,
+    );
+  }
+
+  /** The quota error a message carries, or null when it carries none: the
+   * error's own message, or one a handler flattened into a longer text. */
+  public static fromMessage(message: string): ModelQuotaExhaustedError | null {
+    const match = MODEL_QUOTA_MESSAGE_PATTERN.exec(message);
+    if (match === null) {
+      return null;
+    }
+    const resumeAt = new Date(match[1]);
+    const resetAt = match[2] === undefined ? null : new Date(match[2]);
+    if (Number.isNaN(resumeAt.getTime()) || (resetAt !== null && Number.isNaN(resetAt.getTime()))) {
+      return null;
+    }
+    return new ModelQuotaExhaustedError(resumeAt, resetAt, decodeProviderId(match[3]), match[4]);
+  }
+}
+
+// The provider id is written URI-encoded — with the two parentheses
+// escaped as well, which encodeURIComponent leaves alone — so it can never
+// contain the delimiters the pattern reads it between.
+function encodeProviderId(providerId: string): string {
+  return encodeURIComponent(providerId).replace(/[()]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+const MODEL_QUOTA_MESSAGE_PATTERN =
+  /opencode provider quota exhausted: next attempt at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)(?:; quota resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)|; no reset stated) \(([^)]*)\): ([\s\S]*)/;
+
+// The provider id is written URI-encoded so it can never contain the
+// closing parenthesis the pattern reads it up to. A text that does not
+// decode was not written by this error; it is read as it stands.
+function decodeProviderId(encoded: string): string {
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return encoded;
+  }
+}
+
 export class UnexpectedStateError extends ConcordError {
   public constructor(message: string) {
     super(message);

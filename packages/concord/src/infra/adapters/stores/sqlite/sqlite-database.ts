@@ -146,6 +146,7 @@ export class SqliteDatabase implements Closeable {
     this.migrateRunsConsumerId();
     this.migrateRunsFailure();
     this.migrateRunsTimestamps();
+    this.migrateRunsQuotaWait();
     this.migrateContextsSecrets();
     this.migrateConsumerStatesWaitForOffPeak();
     this.migrateProducerStatesOffPeakOnly();
@@ -210,6 +211,14 @@ export class SqliteDatabase implements Closeable {
     const hasFinishedAt = columns.some((column) => column.name === "finished_at");
     if (!hasFinishedAt) {
       this.db.exec("ALTER TABLE runs ADD COLUMN finished_at TEXT");
+    }
+  }
+
+  private migrateRunsQuotaWait(): void {
+    const columns = this.db.prepare("PRAGMA table_info(runs)").all() as TableColumn[];
+    const hasQuotaWait = columns.some((column) => column.name === "quota_wait");
+    if (!hasQuotaWait) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN quota_wait TEXT");
     }
   }
 
