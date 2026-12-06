@@ -49,7 +49,7 @@ function handleClick(): void {
       </div>
       <div class="flex shrink-0 flex-col items-end gap-2">
         <button
-          v-if="run.state === 'RUNNING' || run.state === 'WAIT_FOR_OFFPEAK'"
+          v-if="run.state === 'RUNNING' || run.state === 'WAIT_FOR_OFFPEAK' || run.state === 'WAIT_FOR_QUOTA'"
           :disabled="store.isAborting(run.id)"
           class="cursor-pointer px-1 font-text text-sm text-error transition-opacity hover:opacity-70 disabled:cursor-not-allowed disabled:opacity-50"
           @click="handleAbort"
@@ -84,6 +84,7 @@ function handleClick(): void {
         <span v-if="run.startedAt && run.finishedAt">
           {{ formatDatetime(run.finishedAt) }} ({{ formatDuration(run.startedAt, run.finishedAt) }})
         </span>
+        <span v-else-if="run.state === 'WAIT_FOR_QUOTA'">waiting for quota…</span>
         <span v-else-if="run.startedAt">running…</span>
         <span v-else>—</span>
       </dd>

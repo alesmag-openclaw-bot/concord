@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import { WebSocket } from "ws";
 import { Event } from "../src/domain/entities/event";
 import { Run, RunFailure } from "../src/domain/entities/run";
+import { QuotaWait } from "../src/domain/entities/quota-wait";
 import { Context } from "../src/domain/entities/context";
 import { failure } from "../src/domain/result";
 import type { Producer } from "../src/domain/ports/in/producer";
@@ -468,6 +469,60 @@ describe("HTTP API — runs endpoints", () => {
     expect(result.body.data.failure?.errorName).toBe("EventHandlerError");
     expect(result.body.data.failure?.message).toBe("boom");
     expect(result.body.data.failure?.stack).toBe("stack-line");
+  });
+
+  it("exposes the quota wait of a parked run on the detail endpoint", async () => {
+    const eventStore = new InMemoryEventStore();
+    const runRepository = new InMemoryRunRepository();
+
+    const startedAt = new Date("2026-12-05T20:18:11.960Z");
+    const event = new Event<unknown>("evt-1", "p-1", "pevt-1", startedAt, "foo", { x: 1 });
+    await eventStore.save(event);
+    const parked = new Run<unknown>("run-parked", event, "pr-rework", "RUNNING", null, startedAt);
+    parked.markWaitingForQuota(
+      new QuotaWait(
+        new Date("2026-12-05T22:14:06.000Z"),
+        new Date("2026-12-05T22:14:06.000Z"),
+        startedAt,
+        1,
+        "zai-coding-plan",
+        "Usage limit reached for 5 hour.",
+      ),
+    );
+    await runRepository.save(parked);
+    await runRepository.save(new Run("run-plain", event, "pr-merge", "SUCCEEDED"));
+
+    const baseUrl = await boot(eventStore, runRepository);
+
+    const parkedResult = await apiRequest<{
+      ok: boolean;
+      data: {
+        state: string;
+        failure: unknown;
+        quotaWait: {
+          resumeAt: string;
+          resetAt: string | null;
+          since: string;
+          attempts: number;
+          providerId: string;
+          message: string;
+        } | null;
+      };
+    }>(baseUrl, "/api/runs/run-parked");
+
+    expect(parkedResult.body.data.state).toBe("WAIT_FOR_QUOTA");
+    expect(parkedResult.body.data.failure).toBeNull();
+    expect(parkedResult.body.data.quotaWait).toEqual({
+      resumeAt: "2026-12-05T22:14:06.000Z",
+      resetAt: "2026-12-05T22:14:06.000Z",
+      since: "2026-12-05T20:18:11.960Z",
+      attempts: 1,
+      providerId: "zai-coding-plan",
+      message: "Usage limit reached for 5 hour.",
+    });
+
+    const plainResult = await apiRequest<{ ok: boolean; data: { quotaWait: unknown } }>(baseUrl, "/api/runs/run-plain");
+    expect(plainResult.body.data.quotaWait).toBeNull();
   });
 
   it("returns runs for a specific event and NOT_FOUND for an unknown event", async () => {
@@ -1689,7 +1744,7 @@ describe("HTTP API — pause, replay, abort, restart", () => {
     const getPauseState = new GetPauseStateInteractor(pauseStateRepository);
     const setPauseState = new SetPauseStateInteractor(pauseStateRepository, observer);
     const replayEvent = new ReplayEventInteractor(eventStore, sink, idGenerator, clock);
-    const abortRun = new AbortRunInteractor(runRepository, abortRegistry, observer);
+    const abortRun = new AbortRunInteractor(runRepository, abortRegistry, dispatcher);
     const restartRun = new RestartRunInteractor(runRepository, consumerRegistry, consumerStateRepository, dispatcher);
     server = new HttpApiServer(
       "127.0.0.1",

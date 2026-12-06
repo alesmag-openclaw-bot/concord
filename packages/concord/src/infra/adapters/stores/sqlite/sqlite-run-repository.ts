@@ -14,7 +14,7 @@ import {
 import type { ListQuery, ListResult } from "../../../../domain/list";
 import type { SqliteDatabase } from "./sqlite-database";
 import { EventV1 } from "./dto/event-v1";
-import { RunV1, serializeRunFailure, deserializeRunFailure } from "./dto/run-v1";
+import { RunV1, serializeRunFailure, deserializeRunFailure, serializeQuotaWait, deserializeQuotaWait } from "./dto/run-v1";
 
 interface RunJoinRow {
   run_version: string;
@@ -25,6 +25,7 @@ interface RunJoinRow {
   run_failure: string | null;
   run_started_at: string | null;
   run_finished_at: string | null;
+  run_quota_wait: string | null;
   event_version: string;
   event_id: string;
   event_producer_id: string;
@@ -48,6 +49,7 @@ const JOIN_SELECT = `
   runs.failure AS run_failure,
   runs.started_at AS run_started_at,
   runs.finished_at AS run_finished_at,
+  runs.quota_wait AS run_quota_wait,
   events.version AS event_version,
   events.id AS event_id,
   events.producer_id AS event_producer_id,
@@ -73,7 +75,7 @@ export class SqliteRunRepository implements RunRepository {
 
   public constructor(database: SqliteDatabase) {
     this.insert = database.prepare(
-      "INSERT OR REPLACE INTO runs (version, id, event_id, consumer_id, state, failure, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO runs (version, id, event_id, consumer_id, state, failure, started_at, finished_at, quota_wait) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     this.selectById = database.prepare(
       `SELECT ${JOIN_SELECT} WHERE runs.id = ?`,
@@ -110,6 +112,7 @@ export class SqliteRunRepository implements RunRepository {
       serializeRunFailure(dto.failure),
       dto.startedAt,
       dto.finishedAt,
+      serializeQuotaWait(dto.quotaWait),
     );
       return success(undefined);
     } catch (cause) {
@@ -181,6 +184,7 @@ export class SqliteRunRepository implements RunRepository {
         deserializeRunFailure(row.run_failure),
         row.run_started_at,
         row.run_finished_at,
+        deserializeQuotaWait(row.run_quota_wait),
       );
       return dto.toDomain(event);
     } else {

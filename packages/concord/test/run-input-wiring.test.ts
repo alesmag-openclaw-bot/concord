@@ -139,7 +139,6 @@ function buildWiring(
     observer,
   );
   const submitRunInput = new SubmitRunInputInteractor(formRepository, inputRegistry, clock);
-  const abortRun = new AbortRunInteractor(runRepository, abortRegistry, observer);
   const dispatcher = new RunDispatcher(
     runRepository,
     idGenerator,
@@ -157,6 +156,7 @@ function buildWiring(
     new NoOpRunCompletionHook(),
     inputTimeoutMs,
   );
+  const abortRun = new AbortRunInteractor(runRepository, abortRegistry, dispatcher);
   const definition: FormDefinition = {
     prompt: "Which plan?",
     fields: [

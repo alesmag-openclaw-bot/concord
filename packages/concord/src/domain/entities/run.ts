@@ -1,4 +1,5 @@
 import { Event } from "./event";
+import { QuotaWait } from "./quota-wait";
 import { IllegalRunTransitionError } from "../exceptions/errors";
 
 export type RunState =
@@ -9,6 +10,7 @@ export type RunState =
   | "ABORTED"
   | "TIMED_OUT"
   | "WAIT_FOR_OFFPEAK"
+  | "WAIT_FOR_QUOTA"
   | "PENDING_INPUT"
   | "SUPERSEDED";
 
@@ -29,6 +31,7 @@ export class Run<T> {
   public failure: RunFailure | null;
   public startedAt: Date | null;
   public finishedAt: Date | null;
+  public quotaWait: QuotaWait | null;
 
   public constructor(
     public readonly id: string,
@@ -38,15 +41,22 @@ export class Run<T> {
     failure: RunFailure | null = null,
     startedAt: Date | null = null,
     finishedAt: Date | null = null,
+    quotaWait: QuotaWait | null = null,
   ) {
     this.state = state;
     this.failure = failure;
     this.startedAt = startedAt;
     this.finishedAt = finishedAt;
+    this.quotaWait = quotaWait;
   }
 
   public markRunning(now: Date = new Date()): void {
-    if (this.state !== "NOT_STARTED" && this.state !== "WAIT_FOR_OFFPEAK" && this.state !== "PENDING_INPUT") {
+    if (
+      this.state !== "NOT_STARTED" &&
+      this.state !== "WAIT_FOR_OFFPEAK" &&
+      this.state !== "WAIT_FOR_QUOTA" &&
+      this.state !== "PENDING_INPUT"
+    ) {
       throw new IllegalRunTransitionError(this.state, "RUNNING");
     }
     this.state = "RUNNING";
@@ -65,7 +75,12 @@ export class Run<T> {
   }
 
   public markFailed(failure: RunFailure, now: Date = new Date()): void {
-    if (this.state !== "RUNNING" && this.state !== "WAIT_FOR_OFFPEAK" && this.state !== "PENDING_INPUT") {
+    if (
+      this.state !== "RUNNING" &&
+      this.state !== "WAIT_FOR_OFFPEAK" &&
+      this.state !== "WAIT_FOR_QUOTA" &&
+      this.state !== "PENDING_INPUT"
+    ) {
       throw new IllegalRunTransitionError(this.state, "FAILED");
     }
     this.state = "FAILED";
@@ -78,6 +93,7 @@ export class Run<T> {
       this.state !== "NOT_STARTED" &&
       this.state !== "RUNNING" &&
       this.state !== "WAIT_FOR_OFFPEAK" &&
+      this.state !== "WAIT_FOR_QUOTA" &&
       this.state !== "PENDING_INPUT"
     ) {
       throw new IllegalRunTransitionError(this.state, "ABORTED");
@@ -101,6 +117,18 @@ export class Run<T> {
       throw new IllegalRunTransitionError(this.state, "WAIT_FOR_OFFPEAK");
     }
     this.state = "WAIT_FOR_OFFPEAK";
+  }
+
+  // Parks a running run until the model provider's quota returns. Only a
+  // run whose handler ran can park for quota: the provider refuses a
+  // request, and a run that never started makes none. The quotaWait record
+  // stays on the run when it resumes (see QuotaWait).
+  public markWaitingForQuota(quotaWait: QuotaWait): void {
+    if (this.state !== "RUNNING") {
+      throw new IllegalRunTransitionError(this.state, "WAIT_FOR_QUOTA");
+    }
+    this.state = "WAIT_FOR_QUOTA";
+    this.quotaWait = quotaWait;
   }
 
   public markPendingInput(now: Date = new Date()): void {

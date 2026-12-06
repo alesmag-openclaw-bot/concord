@@ -36,6 +36,7 @@ function handleRestart(event: MouseEvent): void {
     </td>
     <td class="px-3 py-2 font-mono text-xs whitespace-nowrap text-text-muted">
       <span v-if="run.startedAt && run.finishedAt">{{ formatDuration(run.startedAt, run.finishedAt) }}</span>
+      <span v-else-if="run.state === 'WAIT_FOR_QUOTA'" class="text-text-muted/70">waiting for quota…</span>
       <span v-else-if="run.startedAt" class="text-text-muted/70">running…</span>
       <span v-else>—</span>
     </td>
@@ -44,7 +45,7 @@ function handleRestart(event: MouseEvent): void {
     <td class="px-3 py-2 font-mono text-xs break-all text-text-muted">{{ run.event.producerEventId }}</td>
     <td class="px-3 py-2 space-x-2">
       <button
-        v-if="run.state === 'RUNNING' || run.state === 'WAIT_FOR_OFFPEAK'"
+        v-if="run.state === 'RUNNING' || run.state === 'WAIT_FOR_OFFPEAK' || run.state === 'WAIT_FOR_QUOTA'"
         :disabled="store.isAborting(run.id)"
         class="cursor-pointer px-1 font-text text-sm text-error transition-opacity hover:opacity-70 disabled:cursor-not-allowed disabled:opacity-50"
         @click="handleAbort"

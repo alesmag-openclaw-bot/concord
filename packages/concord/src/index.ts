@@ -1,5 +1,6 @@
 export { Event } from "./domain/entities/event";
 export { Run, type RunState, RunFailure } from "./domain/entities/run";
+export { QuotaWait } from "./domain/entities/quota-wait";
 export { Consumer } from "./domain/entities/consumer";
 export { Context } from "./domain/entities/context";
 export { Credential } from "./domain/entities/credential";
@@ -44,6 +45,7 @@ export {
   EventHandlerError,
   UnexpectedHandlerError,
   RunSupersededError,
+  ModelQuotaExhaustedError,
   UnexpectedStateError,
   ContextNotFoundError,
   ContextAlreadyExistsError,
@@ -125,13 +127,19 @@ export { type ConsumerConfigResolver } from "./domain/ports/out/consumer-config-
 export { type ConsumerSecretResolver } from "./domain/ports/out/consumer-secret-resolver";
 export { type PeakHoursRepository } from "./domain/ports/out/peak-hours-repository";
 export { type PeakSchedule } from "./domain/ports/out/peak-schedule";
+export { type ModelQuotaRefusal, type ModelQuotaSchedule } from "./domain/ports/out/model-quota-schedule";
 export { type IdGenerator } from "./domain/ports/out/id-generator";
 export { type Clock } from "./domain/ports/out/clock";
 export { type EventLifecycleObserver } from "./domain/ports/out/event-lifecycle-observer";
 export { type PauseStateRepository } from "./domain/ports/out/pause-state-repository";
 export { type RunAbortRegistry, type AbortHandle } from "./domain/ports/out/run-abort-registry";
 export { type RunTimeoutClock, type RunTimeoutHandle } from "./domain/ports/out/run-timeout-clock";
-export { type RunTimeoutResolver, DEFAULT_RUN_TIMEOUT_MS, DEFAULT_RUN_INPUT_TIMEOUT_MS } from "./domain/ports/out/run-timeout-resolver";
+export {
+  type RunTimeoutResolver,
+  DEFAULT_RUN_TIMEOUT_MS,
+  DEFAULT_RUN_INPUT_TIMEOUT_MS,
+  DEFAULT_QUOTA_WAIT_TIMEOUT_MS,
+} from "./domain/ports/out/run-timeout-resolver";
 export { type FormRepository } from "./domain/ports/out/form-repository";
 export { type RunUpdateRepository } from "./domain/ports/out/run-update-repository";
 export { type RunInputRegistry, type RunInputHandle } from "./domain/ports/out/run-input-registry";
@@ -164,7 +172,7 @@ export { type CanonicalRequestBuilder, type CanonicalRequestInput } from "./doma
 export { type ListQuery, type ListResult } from "./domain/list";
 
 export { SignalEventInteractor } from "./domain/interactors/signal-event-interactor";
-export { RunDispatcher } from "./domain/interactors/run-dispatcher";
+export { RunDispatcher, type ResumeOutcome } from "./domain/interactors/run-dispatcher";
 export { GetPauseStateInteractor } from "./domain/interactors/get-pause-state-interactor";
 export { SetPauseStateInteractor } from "./domain/interactors/set-pause-state-interactor";
 export { ReplayEventInteractor } from "./domain/interactors/replay-event-interactor";
@@ -233,6 +241,13 @@ export {
   type RunInputRequestedPayload,
   type RunInputEventEmitter,
 } from "./domain/events/run-input-event";
+export {
+  CONCORD_RUN_QUOTA_PRODUCER_ID,
+  RUN_QUOTA_WAIT,
+  type RunQuotaWaitPayload,
+  type RunQuotaWaitEventEmitter,
+} from "./domain/events/run-quota-wait-event";
+export { RunQuotaWaitEmitter } from "./infra/adapters/producers/inline/run-quota-wait-emitter";
 export { SqliteDatabase } from "./infra/adapters/stores/sqlite/sqlite-database";
 export { SqliteEventStore } from "./infra/adapters/stores/sqlite/sqlite-event-store";
 export { SqliteRunRepository } from "./infra/adapters/stores/sqlite/sqlite-run-repository";
@@ -352,6 +367,8 @@ export {
   HttpApiV2OpencodeClientFactory,
   awaitSessionQuiescence,
   BACKGROUND_WORK_POLL_MS,
+  DEFAULT_QUOTA_RETRY_INTERVAL_MS,
+  providerQuotaRefusalOf,
   type BackgroundWorkObserver,
   type SessionQuiescenceProbe,
   type SessionQuiescenceRequest,
@@ -399,6 +416,20 @@ export { ConfigRunTimeoutResolver, RUN_TIMEOUT_MS_KEY } from "./infra/adapters/c
 export { RepositoryConsumerSecretResolver } from "./infra/adapters/config/repository-consumer-secret-resolver";
 export { IntlPeakSchedule } from "./infra/adapters/scheduling/intl-peak-schedule";
 export { OffPeakScheduler, type SchedulerTimer } from "./infra/adapters/scheduling/off-peak-scheduler";
+export {
+  QuotaWaitScheduler,
+  QUOTA_WAIT_RECHECK_MS,
+} from "./infra/adapters/scheduling/quota-wait-scheduler";
+export {
+  ProviderModelQuotaSchedule,
+  KNOWN_QUOTA_RESET_GRAMMARS,
+  type QuotaResetGrammar,
+} from "./infra/adapters/scheduling/provider-model-quota-schedule";
+export {
+  instantOfZonedWallClock,
+  offsetMinutesAt,
+  type ZonedWallClock,
+} from "./infra/adapters/scheduling/zoned-wall-clock";
 export { ProducerScheduler } from "./infra/adapters/scheduling/producer-scheduler";
 
 export { AGENT_CONSUMER_CONFIG_SCHEMA, AGENT_GITHUB_TOKEN_SECRET } from "./infra/adapters/consumers/agents/agent-config-schema";
@@ -466,6 +497,7 @@ export {
   type EventDto,
   type RunDto,
   type RunFailureDto,
+  type QuotaWaitDto,
   type ProducerDto,
   type ConsumerDto,
   type ConsumerConfigParameterDto,
@@ -497,6 +529,7 @@ export {
   toEventDto,
   toRunDto,
   toRunFailureDto,
+  toQuotaWaitDto,
   toProducerDto,
   toConsumerDto,
   toContextDto,

@@ -175,8 +175,7 @@ describe("AbortRunInteractor with WAIT_FOR_OFFPEAK", () => {
     const handler = new RecordingHandler(successfulOutcome());
     fixture.consumerRegistry.register(new Consumer<unknown>("c-1", new TypeRule("foo"), handler, [], []));
     await fixture.consumerStateRepository.setWaitForOffPeak("c-1", true);
-    const observer = new NoOpEventLifecycleObserver();
-    const abort = new AbortRunInteractor(fixture.runRepository, fixture.abortRegistry, observer);
+    const abort = new AbortRunInteractor(fixture.runRepository, fixture.abortRegistry, fixture.dispatcher);
 
     const consumer = fixture.consumerRegistry.all()[0];
     const parked = await fixture.dispatcher.dispatch(event(), consumer);
@@ -188,7 +187,7 @@ describe("AbortRunInteractor with WAIT_FOR_OFFPEAK", () => {
 
   it("throws RunNotFoundError when aborting an unknown id", async () => {
     const fixture = buildFixture({ peak: false, peakHours: { start: "09:00", end: "17:00", timezone: "UTC" } });
-    const abort = new AbortRunInteractor(fixture.runRepository, fixture.abortRegistry, new NoOpEventLifecycleObserver());
+    const abort = new AbortRunInteractor(fixture.runRepository, fixture.abortRegistry, fixture.dispatcher);
     await expect(abort.abort("nope")).rejects.toBeInstanceOf(RunNotFoundError);
   });
 
@@ -196,7 +195,7 @@ describe("AbortRunInteractor with WAIT_FOR_OFFPEAK", () => {
     const fixture = buildFixture({ peak: false, peakHours: { start: "09:00", end: "17:00", timezone: "UTC" } });
     const handler = new RecordingHandler(successfulOutcome());
     fixture.consumerRegistry.register(new Consumer<unknown>("c-1", new TypeRule("foo"), handler, [], []));
-    const abort = new AbortRunInteractor(fixture.runRepository, fixture.abortRegistry, new NoOpEventLifecycleObserver());
+    const abort = new AbortRunInteractor(fixture.runRepository, fixture.abortRegistry, fixture.dispatcher);
 
     const consumer = fixture.consumerRegistry.all()[0];
     const finished = await fixture.dispatcher.dispatch(event(), consumer);

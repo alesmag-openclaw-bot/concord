@@ -135,7 +135,7 @@ function buildFixture(): Fixture {
     addEventTemplate: () => {},
   });
   void producer.start(sink);
-  const abort = new AbortRunInteractor(runRepository, abortRegistry, observer);
+  const abort = new AbortRunInteractor(runRepository, abortRegistry, dispatcher);
   return { sink, eventStore, runRepository, consumerRegistry, idGenerator, clock, producer, abort };
 }
 

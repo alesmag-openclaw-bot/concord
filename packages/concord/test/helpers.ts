@@ -14,6 +14,7 @@ import type { RunAbortRegistry } from "../src/domain/ports/out/run-abort-registr
 import type { RunTimeoutResolver } from "../src/domain/ports/out/run-timeout-resolver";
 import { DEFAULT_RUN_TIMEOUT_MS } from "../src/domain/ports/out/run-timeout-resolver";
 import type { RunTimeoutClock } from "../src/domain/ports/out/run-timeout-clock";
+import { DEFAULT_QUOTA_WAIT_TIMEOUT_MS } from "../src/domain/ports/out/run-timeout-resolver";
 import type { RunCompletionHook } from "../src/domain/ports/out/run-completion-hook";
 import { NoOpRunCompletionHook } from "../src/domain/ports/out/run-completion-hook";
 import { noopLogger } from "../src/domain/ports/out/logger";
@@ -413,6 +414,7 @@ export interface DispatcherDeps {
   readonly timeoutClock?: RunTimeoutClock;
   readonly completionHook?: RunCompletionHook;
   readonly inputTimeoutMs?: number;
+  readonly quotaWaitTimeoutMs?: number;
 }
 
 export function buildDispatcher(deps: DispatcherDeps): RunDispatcher {
@@ -432,6 +434,7 @@ export function buildDispatcher(deps: DispatcherDeps): RunDispatcher {
     noopLogContextScope,
     deps.completionHook ?? new NoOpRunCompletionHook(),
     deps.inputTimeoutMs,
+    deps.quotaWaitTimeoutMs,
   );
 }
 

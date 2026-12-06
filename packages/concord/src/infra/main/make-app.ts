@@ -87,7 +87,9 @@ import { InMemoryPullRequestLifecycleStore } from "../adapters/producers/github/
 import { EventEmittingContextResolver, CONCORD_PRODUCER_ID } from "../adapters/context/event-emitting-context-resolver";
 import { REPLAY_PRODUCER_ID } from "../adapters/replay/replay-producer-id";
 import { CONCORD_RUN_INPUT_PRODUCER_ID } from "../../domain/events/run-input-event";
+import { CONCORD_RUN_QUOTA_PRODUCER_ID } from "../../domain/events/run-quota-wait-event";
 import { InlineProducer } from "../adapters/producers/inline/inline-producer";
+import { RunQuotaWaitEmitter } from "../adapters/producers/inline/run-quota-wait-emitter";
 import { CompositeEventLifecycleObserver } from "../adapters/api/composite-event-lifecycle-observer";
 import { StreamBroadcaster } from "../adapters/api/stream-broadcaster";
 import { HttpApiServer } from "../adapters/api/http-api-server";
@@ -108,6 +110,7 @@ import { ConfigRunTimeoutResolver, DEFAULT_RUN_TIMEOUT_MS } from "../adapters/co
 import { RepositoryConsumerSecretResolver } from "../adapters/config/repository-consumer-secret-resolver";
 import { IntlPeakSchedule } from "../adapters/scheduling/intl-peak-schedule";
 import { OffPeakScheduler } from "../adapters/scheduling/off-peak-scheduler";
+import { QuotaWaitScheduler } from "../adapters/scheduling/quota-wait-scheduler";
 import { ProducerScheduler } from "../adapters/scheduling/producer-scheduler";
 import {
   Argon2PasswordSecretDeriver,
@@ -240,6 +243,18 @@ export function MakeApp(config: AppConfig = {}): App {
   );
   observer.add(offPeakScheduler);
 
+  // Wakes the runs parked in WAIT_FOR_QUOTA at the instant each records,
+  // including those parked before a restart. Like the off-peak drain it
+  // re-drives consumer runs, so it starts after the producers (see
+  // postProducerStartables below).
+  const quotaWaitScheduler = new QuotaWaitScheduler(
+    runDispatcher,
+    persistence.runRepository,
+    clock,
+    logger,
+  );
+  observer.add(quotaWaitScheduler);
+
   // Owns when producers run: it starts the always-on ones at boot and
   // engages the off-peak-only ones only while they are enabled, the app is
   // unpaused and the instant is off-peak. It is added to the observer for
@@ -295,6 +310,21 @@ export function MakeApp(config: AppConfig = {}): App {
   producerRegistry.register({ producerId: CONCORD_RUN_INPUT_PRODUCER_ID, disableable: false });
   startables.push({ start: async () => { await runInputProducer.start(eventSink); } });
 
+  // Every run that parks for its model provider's quota announces it as a
+  // run.quota_wait event, for whatever watches the chain to notice the pause.
+  const runQuotaWaitProducer = new InlineProducer(CONCORD_RUN_QUOTA_PRODUCER_ID);
+  runQuotaWaitProducer.register({
+    idGenerator,
+    clock,
+    contexts,
+    addProducer: () => {},
+    addConsumer: () => {},
+    addEventTemplate: () => {},
+  });
+  producerRegistry.register({ producerId: CONCORD_RUN_QUOTA_PRODUCER_ID, disableable: false });
+  startables.push({ start: async () => { await runQuotaWaitProducer.start(eventSink); } });
+  observer.add(new RunQuotaWaitEmitter(runQuotaWaitProducer, logger));
+
 
   const requestRunInput = new RequestRunInputInteractor(
     persistence.runRepository,
@@ -320,15 +350,16 @@ export function MakeApp(config: AppConfig = {}): App {
     clock,
   );
 
-  // The off-peak drain re-drives parked consumer runs, whose handlers can emit
-  // through their InlineProducers — so it must start only AFTER the producer
-  // start phase (see App.start). The producer scheduler is the last of them:
-  // it engages the off-peak-only producers once the interrupted runs are
-  // reconciled and the parked runs drained. Kept out of `startables` for
-  // those reasons; the scheduler is closed by App.stop() itself, before the
-  // closeables.
-  const postProducerStartables: Startable[] = [offPeakScheduler, producerScheduler];
+  // The off-peak drain and the quota scheduler re-drive parked consumer
+  // runs, whose handlers can emit through their InlineProducers — so both
+  // must start only AFTER the producer start phase (see App.start). The
+  // producer scheduler is the last of them: it engages the off-peak-only
+  // producers once the interrupted runs are reconciled and the parked runs
+  // drained. Kept out of `startables` for those reasons; the producer
+  // scheduler is closed by App.stop() itself, before the closeables.
+  const postProducerStartables: Startable[] = [offPeakScheduler, quotaWaitScheduler, producerScheduler];
   closeables.push(offPeakScheduler);
+  closeables.push(quotaWaitScheduler);
   if (config.api !== undefined) {
     const auth = defaultAuthConfig(config.auth);
 
@@ -350,7 +381,7 @@ export function MakeApp(config: AppConfig = {}): App {
     const getPauseState = new GetPauseStateInteractor(persistence.pauseStateRepository);
     const setPauseState = new SetPauseStateInteractor(persistence.pauseStateRepository, observer);
     const replayEvent = new ReplayEventInteractor(persistence.eventStore, eventSink, idGenerator, clock);
-    const abortRun = new AbortRunInteractor(persistence.runRepository, abortRegistry, observer);
+    const abortRun = new AbortRunInteractor(persistence.runRepository, abortRegistry, runDispatcher);
     const restartRun = new RestartRunInteractor(
       persistence.runRepository,
       registry,

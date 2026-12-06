@@ -20,6 +20,12 @@ import type { Logger } from "../ports/out/logger";
  * off-peak, or at the next off-peak boundary when in peak). Marking them FAILED
  * here would race that scheduler and silently drop parked work on every
  * restart.
+ *
+ * WAIT_FOR_QUOTA is excluded for the same reason. It holds no in-memory state
+ * either — nothing executes while it waits, and when to resume it is
+ * persisted on the run — and is recovered by the QuotaWaitScheduler, which
+ * resumes it at the instant it records, or at once when that instant passed
+ * while the process was down.
  */
 const ORPHANED_STATES: readonly RunState[] = ["RUNNING", "PENDING_INPUT"];
 const RECONCILE_BATCH_LIMIT = 500;

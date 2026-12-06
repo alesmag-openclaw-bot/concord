@@ -26,3 +26,14 @@ export const DEFAULT_RUN_TIMEOUT_MS: number = 60 * 60 * 1000;
  * zones without leaving runs parked indefinitely.
  */
 export const DEFAULT_RUN_INPUT_TIMEOUT_MS: number = 24 * 60 * 60 * 1000;
+
+/**
+ * Default upper bound on how long a run may wait, in total, for its model
+ * provider's exhausted quota to return (the WAIT_FOR_QUOTA state). The
+ * execution timeout ({@link DEFAULT_RUN_TIMEOUT_MS}) does not run while the
+ * run is parked, so a separate bound is what guarantees that a quota that
+ * never returns leaves the run FAILED, for the operator, instead of parked
+ * forever. A full day covers the longest window a provider states in practice
+ * — a five-hour plan allowance resets well within it — with margin.
+ */
+export const DEFAULT_QUOTA_WAIT_TIMEOUT_MS: number = 24 * 60 * 60 * 1000;

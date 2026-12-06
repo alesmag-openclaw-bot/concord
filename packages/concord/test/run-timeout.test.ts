@@ -51,7 +51,7 @@ function buildDispatcherFixture(timeoutMs: number): {
   const clock = new FixedClock();
   const timeoutResolver = new CapturingTimeoutResolver(timeoutMs);
   const dispatcher = buildDispatcher({ runRepository, idGenerator, observer, abortRegistry, clock, timeoutResolver });
-  const abort = new AbortRunInteractor(runRepository, abortRegistry, observer);
+  const abort = new AbortRunInteractor(runRepository, abortRegistry, dispatcher);
   return { dispatcher, abort, runRepository, timeoutResolver };
 }
 

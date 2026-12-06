@@ -75,7 +75,7 @@ function buildDispatcherFixture(overrides: { readonly onRunningSaved?: (runId: s
   const idGenerator = new SequentialIdGenerator();
   const clock = new (class implements Clock { public now(): Date { return NOW; } })();
   const dispatcher = buildDispatcher({ runRepository, idGenerator, observer, abortRegistry, clock });
-  const abort = new AbortRunInteractor(runRepository, abortRegistry, observer);
+  const abort = new AbortRunInteractor(runRepository, abortRegistry, dispatcher);
   return { dispatcher, abort, runRepository: inner, abortRegistry };
 }
 
@@ -115,7 +115,7 @@ describe("AbortRunInteractor", () => {
       abortRegistry,
       clock,
     });
-    const abort = new AbortRunInteractor(innerRepository, abortRegistry, observer);
+    const abort = new AbortRunInteractor(innerRepository, abortRegistry, dispatcher);
 
     const handler = new HangingHandler();
     const consumer = new Consumer<unknown>("c-1", new TypeRule("foo"), handler, [], []);

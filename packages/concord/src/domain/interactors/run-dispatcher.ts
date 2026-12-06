@@ -1,5 +1,6 @@
 import type { Event } from "../entities/event";
-import { Run, RunFailure } from "../entities/run";
+import { Run, RunFailure, type RunState } from "../entities/run";
+import { QuotaWait } from "../entities/quota-wait";
 import type { Consumer } from "../entities/consumer";
 import type { RunRepository } from "../ports/out/run-repository";
 import type { IdGenerator } from "../ports/out/id-generator";
@@ -11,7 +12,7 @@ import type { PeakSchedule } from "../ports/out/peak-schedule";
 import type { ConsumerStateRepository } from "../ports/out/consumer-state-repository";
 import type { ConsumerRegistry } from "../ports/out/consumer-registry";
 import type { RunTimeoutResolver } from "../ports/out/run-timeout-resolver";
-import { DEFAULT_RUN_INPUT_TIMEOUT_MS } from "../ports/out/run-timeout-resolver";
+import { DEFAULT_RUN_INPUT_TIMEOUT_MS, DEFAULT_QUOTA_WAIT_TIMEOUT_MS } from "../ports/out/run-timeout-resolver";
 import type { RunTimeoutClock } from "../ports/out/run-timeout-clock";
 import type { Logger } from "../ports/out/logger";
 import type {
@@ -24,7 +25,27 @@ import type { LogContextScope } from "../ports/out/log-context";
 import type { Result } from "../result";
 import { failure } from "../result";
 import type { EventHandlerError } from "../exceptions/errors";
-import { UnexpectedHandlerError, RunSupersededError, UnexpectedStateError } from "../exceptions/errors";
+import {
+  UnexpectedHandlerError,
+  RunSupersededError,
+  UnexpectedStateError,
+  ModelQuotaExhaustedError,
+} from "../exceptions/errors";
+
+/**
+ * What became of a request to re-drive a parked run on the detached track
+ * (see {@link RunDispatcher.resumeDetached}).
+ */
+export type ResumeOutcome =
+  // The run's handler is executing on the detached track.
+  | { readonly kind: "resumed" }
+  // The run is still parked: its consumer is disabled. It is re-driven once
+  // the consumer is enabled again.
+  | { readonly kind: "left-parked" }
+  // The run is no longer parked: it was aborted, or went on, in the meantime.
+  | { readonly kind: "not-parked" }
+  // The run was marked FAILED: its consumer is no longer registered.
+  | { readonly kind: "failed"; readonly run: Run<unknown> };
 
 export class RunDispatcher {
   private readonly detached: Set<Promise<unknown>> = new Set();
@@ -45,6 +66,7 @@ export class RunDispatcher {
     private readonly logContextScope: LogContextScope,
     private readonly completionHook: RunCompletionHook,
     private readonly inputTimeoutMs: number = DEFAULT_RUN_INPUT_TIMEOUT_MS,
+    private readonly quotaWaitTimeoutMs: number = DEFAULT_QUOTA_WAIT_TIMEOUT_MS,
   ) {}
 
   public async dispatch(event: Event<unknown>, consumer: Consumer<unknown>): Promise<Run<unknown>> {
@@ -60,18 +82,7 @@ export class RunDispatcher {
     if (run.state === "WAIT_FOR_OFFPEAK") {
       return run;
     }
-    const completion = this.execute(run, consumer).catch((cause: unknown) => {
-      this.logger.error("run-dispatcher", "detached run execution failed", {
-        runId: run.id,
-        eventId: run.event.id,
-        consumerId: run.consumerId,
-        error: cause instanceof Error ? cause.message : String(cause),
-      });
-    });
-    this.detached.add(completion);
-    void completion.then(() => {
-      this.detached.delete(completion);
-    });
+    this.trackDetached(run, this.execute(run, consumer));
     return run;
   }
 
@@ -105,10 +116,70 @@ export class RunDispatcher {
     return run;
   }
 
+  // Re-drives a run the engine parked — in WAIT_FOR_OFFPEAK or
+  // WAIT_FOR_QUOTA — and, once its handler is under way, waits for the run
+  // to finish. Returns null when the run is not parked, and the run itself
+  // when it could not be re-driven (see prepareResume).
   public async resume(runId: string): Promise<Run<unknown> | null> {
-    const run = await this.runRepository.getById(runId);
-    if (run.state !== "WAIT_FOR_OFFPEAK") {
+    const prepared = await this.prepareResume(runId);
+    if (prepared.kind === "not-parked") {
       return null;
+    }
+    if (prepared.kind !== "ready") {
+      return prepared.run;
+    }
+    return this.execute(prepared.run, prepared.consumer);
+  }
+
+  // Re-drives a parked run on the detached track: the caller learns at once
+  // whether the run was taken up, and the handler runs without it having to
+  // wait for the outcome. What wakes a quota-parked run (the
+  // QuotaWaitScheduler) must not sit out the execution it started.
+  public async resumeDetached(runId: string): Promise<ResumeOutcome> {
+    const prepared = await this.prepareResume(runId);
+    if (prepared.kind === "ready") {
+      this.trackDetached(prepared.run, this.execute(prepared.run, prepared.consumer));
+      return { kind: "resumed" };
+    }
+    if (prepared.kind === "failed") {
+      return { kind: "failed", run: prepared.run };
+    }
+    return { kind: prepared.kind };
+  }
+
+  // Aborts a run the engine parked. Nothing is executing, so there is no
+  // controller to abort and no completion to wait for: the run is ended
+  // where it stands. A run parked for quota has run its handler and may
+  // hold run-scoped resources (a worktree), so it is finished exactly as a
+  // run that stopped executing is — the completion hook included. One parked
+  // off-peak never started a handler; the hook then finds nothing to reclaim.
+  public async abortParked(run: Run<unknown>): Promise<Run<unknown>> {
+    if (!isParked(run)) {
+      throw new UnexpectedStateError(`run ${run.id} is not parked and cannot be aborted as parked (state ${run.state})`);
+    }
+    run.markAborted(null, this.clock.now());
+    await this.runRepository.save(run);
+    this.observer.runStateChanged(run);
+    this.notifyCompletion(run);
+    return run;
+  }
+
+  // Everything a parked run needs before its handler can run again. A run
+  // whose consumer is gone is failed here: no later attempt could revive it.
+  // One whose consumer is disabled stays parked — the operator took the
+  // consumer out of service on purpose, and an automatic restart would fight
+  // that decision — and is looked at again later.
+  private async prepareResume(
+    runId: string,
+  ): Promise<
+    | { readonly kind: "ready"; readonly run: Run<unknown>; readonly consumer: Consumer<unknown> }
+    | { readonly kind: "left-parked"; readonly run: Run<unknown> }
+    | { readonly kind: "not-parked" }
+    | { readonly kind: "failed"; readonly run: Run<unknown> }
+  > {
+    const run = await this.runRepository.getById(runId);
+    if (!isParked(run)) {
+      return { kind: "not-parked" };
     }
     const consumer = this.consumerRegistry
       .all()
@@ -117,13 +188,30 @@ export class RunDispatcher {
       run.markFailed(RunFailure.fromError(new UnexpectedHandlerError(new Error(`Consumer ${run.consumerId} no longer registered`))), this.clock.now());
       await this.runRepository.save(run);
       this.observer.runStateChanged(run);
-      return run;
+      return { kind: "failed", run };
     }
     const enabled = await this.consumerStateRepository.get(consumer.consumerId);
     if (!enabled) {
-      return run;
+      return { kind: "left-parked", run };
     }
-    return this.execute(run, consumer);
+    return { kind: "ready", run, consumer };
+  }
+
+  // Tracks an execution on the detached track so awaitDetached() covers it,
+  // and makes sure a rejection there is logged rather than unhandled.
+  private trackDetached(run: Run<unknown>, execution: Promise<Run<unknown>>): void {
+    const completion = execution.catch((cause: unknown) => {
+      this.logger.error("run-dispatcher", "detached run execution failed", {
+        runId: run.id,
+        eventId: run.event.id,
+        consumerId: run.consumerId,
+        error: cause instanceof Error ? cause.message : String(cause),
+      });
+    });
+    this.detached.add(completion);
+    void completion.then(() => {
+      this.detached.delete(completion);
+    });
   }
 
   private async execute(run: Run<unknown>, consumer: Consumer<unknown>): Promise<Run<unknown>> {
@@ -208,42 +296,39 @@ export class RunDispatcher {
       });
       run.markSuperseded(this.clock.now());
     } else {
-      // Handlers wrap thrown causes inconsistently (UnexpectedHandlerError
-      // preserves the cause chain; EventHandlerError flattens it into the
-      // message), so a model stall is recognized by error name anywhere in the
-      // chain or by its distinctive message prefix. When recognized, the
-      // recorded failure carries the sentinel name so the dashboard and the
-      // stall re-dispatch below can distinguish "provider stream died" from a
-      // genuine handler defect.
-      const stallFailure = classifyModelStall(result.error);
-      run.markFailed(stallFailure ?? RunFailure.fromError(result.error), this.clock.now());
+      // A provider that ran out of quota has said nothing about the work:
+      // the run waits for the quota and is started again, not failed (see
+      // parkForQuota). A parked run is not finished, so this execution ends
+      // before the completion hook — the run-scoped resources stay with the
+      // run for the execution that resumes it — and gives up its abort
+      // handle: nothing is executing that an abort could stop. One whose
+      // wait already cost it the whole quota-wait bound fails instead.
+      const quota = classifyModelQuota(result.error);
+      if (quota !== null) {
+        const failure = this.parkForQuota(run, quota);
+        if (failure === null) {
+          await this.runRepository.save(run);
+          this.observer.runStateChanged(run);
+          this.abortRegistry.unregister(run.id);
+          handle.resolve(run);
+          return run;
+        }
+        run.markFailed(failure, this.clock.now());
+      } else {
+        // Handlers wrap thrown causes inconsistently (UnexpectedHandlerError
+        // preserves the cause chain; EventHandlerError flattens it into the
+        // message), so a model stall is recognized by error name anywhere in
+        // the chain or by its distinctive message prefix. When recognized, the
+        // recorded failure carries the sentinel name so the dashboard and the
+        // stall re-dispatch below can distinguish "provider stream died" from
+        // a genuine handler defect.
+        const stallFailure = classifyModelStall(result.error);
+        run.markFailed(stallFailure ?? RunFailure.fromError(result.error), this.clock.now());
+      }
     }
     await this.runRepository.save(run);
     this.observer.runStateChanged(run);
     this.abortRegistry.unregister(run.id);
-
-    // Run-scoped resources (the git worktree an agent run checked out) are
-    // reclaimed here. Scope precision: this is the terminal transition of
-    // execute() — the path every handler-executed run takes whatever ended
-    // it (success, failure, timeout, abort, supersession). Two adjacent
-    // terminal paths deliberately do NOT invoke the hook: a run aborted
-    // before its handler could start (the pre-handler abort checks above)
-    // and a resumed WAIT_FOR_OFFPEAK run whose consumer is no longer
-    // registered (marked failed inside resume()). Both omissions are benign
-    // by construction — no worktree can be tracked before a handler runs,
-    // because tracking happens inside handler execution via the task runner.
-    // Detached on purpose: cleanup can involve git commands that take
-    // seconds, and handle.resolve() unblocks abort waiters that must not
-    // wait on it. The hook contract forbids throwing; failures are logged,
-    // never surfaced into the run's own outcome.
-    void this.completionHook.runFinished({ runId: run.id, state: terminalStateOf(run), detail: finishedRunDetailOf(run) }).catch((cause: unknown) => {
-      this.logger.warn("run-dispatcher", "run completion cleanup failed", {
-        runId: run.id,
-        eventId: run.event.id,
-        consumerId: run.consumerId,
-        error: cause instanceof Error ? cause.message : String(cause),
-      });
-    });
 
     // A terminal model-stall failure is infrastructure trouble, not a verdict
     // on the work: the event chain would otherwise dead-end exactly as it did
@@ -253,12 +338,85 @@ export class RunDispatcher {
     // restarts. Disabled consumers and peak hours are honored by the normal
     // dispatch path (WAIT_FOR_OFFPEAK parking). Fire-and-forget on purpose:
     // handle.resolve() must not wait on the next run's outcome.
+    this.notifyCompletion(run);
+
     if (run.state === "FAILED" && run.failure !== null && run.failure.errorName === MODEL_STALL_ERROR_NAME) {
       void this.redispatchAfterModelStall(run, consumer);
     }
 
     handle.resolve(run);
     return run;
+  }
+
+  // Parks a running run whose handler ended on an exhausted provider quota,
+  // and returns null. Returns the failure to record instead when the quota
+  // has already kept this run waiting for the whole quota-wait bound: a
+  // quota that does not return in a day is reported to the operator as a
+  // failure rather than waited out forever. Each park keeps the instant the
+  // wait began, so the bound measures the whole wait across every attempt,
+  // and never schedules a resume past the bound — the attempt that finds the
+  // bound spent is what ends the run.
+  private parkForQuota(run: Run<unknown>, quota: ModelQuotaExhaustedError): RunFailure | null {
+    const now = this.clock.now();
+    const since = run.quotaWait === null ? now : run.quotaWait.since;
+    const waitedMs = now.getTime() - since.getTime();
+    if (waitedMs >= this.quotaWaitTimeoutMs) {
+      this.logger.warn("run-dispatcher", "provider quota did not return within the quota-wait bound, failing run", {
+        runId: run.id,
+        eventId: run.event.id,
+        consumerId: run.consumerId,
+        providerId: quota.providerId,
+        waitedMs,
+        quotaWaitTimeoutMs: this.quotaWaitTimeoutMs,
+        error: quota.message,
+      });
+      return new RunFailure(
+        ModelQuotaExhaustedError.name,
+        `provider quota did not return within ${this.quotaWaitTimeoutMs}ms of waiting (${quota.providerId}): ${quota.providerMessage}`,
+        null,
+      );
+    }
+    const deadline = new Date(since.getTime() + this.quotaWaitTimeoutMs);
+    const resumeAt = quota.resumeAt.getTime() < deadline.getTime() ? quota.resumeAt : deadline;
+    const attempts = run.quotaWait === null ? 1 : run.quotaWait.attempts + 1;
+    run.markWaitingForQuota(new QuotaWait(resumeAt, quota.resetAt, since, attempts, quota.providerId, quota.providerMessage));
+    this.logger.warn("run-dispatcher", "provider quota exhausted, parking run until it returns", {
+      runId: run.id,
+      eventId: run.event.id,
+      consumerId: run.consumerId,
+      providerId: quota.providerId,
+      resumeAt: resumeAt.toISOString(),
+      attempts,
+      waitedMs,
+      error: quota.message,
+    });
+    return null;
+  }
+
+  // Run-scoped resources (the git worktree an agent run checked out) are
+  // reclaimed here: the dispatcher invokes the hook once a run has reached
+  // a terminal state, which is every path that ends a handler-executed run
+  // (success, failure, timeout, abort, supersession) and the abort of a run
+  // parked after its handler ran. Deliberately NOT invoked: a run aborted
+  // before its handler could start (the pre-handler abort checks in execute)
+  // and a resumed parked run whose consumer is no longer registered (failed
+  // in prepareResume before anything runs). Both omissions are benign by
+  // construction — no worktree is tracked before a handler runs, because
+  // tracking happens inside handler execution via the task runner, and a
+  // consumer cannot vanish while the process that registered it lives.
+  // Detached on purpose: cleanup can involve git commands that take
+  // seconds, and handle.resolve() unblocks abort waiters that must not
+  // wait on it. The hook contract forbids throwing; failures are logged,
+  // never surfaced into the run's own outcome.
+  private notifyCompletion(run: Run<unknown>): void {
+    void this.completionHook.runFinished({ runId: run.id, state: terminalStateOf(run), detail: finishedRunDetailOf(run) }).catch((cause: unknown) => {
+      this.logger.warn("run-dispatcher", "run completion cleanup failed", {
+        runId: run.id,
+        eventId: run.event.id,
+        consumerId: run.consumerId,
+        error: cause instanceof Error ? cause.message : String(cause),
+      });
+    });
   }
 
   private async runHandler(
@@ -499,6 +657,38 @@ const MODEL_STALL_MESSAGE_MARKER = "opencode model stream appeared stalled";
 // How many stalled runs an event may accumulate (across re-dispatches) before
 // the stall is treated as a hard outage and the failure becomes terminal.
 const MAX_STALL_REDISPATCH = 2;
+
+// The two states the engine parks a run in, where nothing executes and no
+// abort handle exists: before its handler starts (WAIT_FOR_OFFPEAK) and
+// between two of its executions (WAIT_FOR_QUOTA).
+const PARKED_STATES: ReadonlySet<RunState> = new Set<RunState>(["WAIT_FOR_OFFPEAK", "WAIT_FOR_QUOTA"]);
+
+function isParked(run: Run<unknown>): boolean {
+  return PARKED_STATES.has(run.state);
+}
+
+// Recognizes an exhausted provider quota through the handler's error
+// wrapping, the same two ways a model stall is recognized below: the
+// ModelQuotaExhaustedError itself somewhere in the cause chain
+// (UnexpectedHandlerError preserves causes), or its message where a handler
+// flattened the error into an EventHandlerError's message. Returns the error
+// to park the run for — carrying when to try again — or null.
+function classifyModelQuota(error: unknown): ModelQuotaExhaustedError | null {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current instanceof Error && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof ModelQuotaExhaustedError) {
+      return current;
+    }
+    const flattened = ModelQuotaExhaustedError.fromMessage(current.message);
+    if (flattened !== null) {
+      return flattened;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
 
 // Recognizes a model stall through the handler's error wrapping: either the
 // sentinel error name appears somewhere in the cause chain (UnexpectedHandlerError
