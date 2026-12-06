@@ -382,7 +382,7 @@ describe("useConcordStore — pause, replay, abort, restart", () => {
 
     const store = useConcordStore();
     store.runs = [
-      { id: "run-1", state: "RUNNING", consumerId: "c-1", failure: null, startedAt: null, finishedAt: null, event: { id: "evt-1", producerId: "p", producerEventId: "p-1", datetime: "", type: "foo", payload: {}, muted: false } },
+      { id: "run-1", state: "RUNNING", consumerId: "c-1", failure: null, startedAt: null, finishedAt: null, quotaWait: null, event: { id: "evt-1", producerId: "p", producerEventId: "p-1", datetime: "", type: "foo", payload: {}, muted: false } },
     ];
     store.runsTotal = 1;
 
@@ -454,7 +454,7 @@ describe("useConcordStore — pause, replay, abort, restart", () => {
 
     const store = useConcordStore();
     store.runs = [
-      { id: "run-1", state: "SUCCEEDED", consumerId: "c-1", failure: null, startedAt: null, finishedAt: null, event: { id: "evt-1", producerId: "p", producerEventId: "p-1", datetime: "", type: "foo", payload: {}, muted: false } },
+      { id: "run-1", state: "SUCCEEDED", consumerId: "c-1", failure: null, startedAt: null, finishedAt: null, quotaWait: null, event: { id: "evt-1", producerId: "p", producerEventId: "p-1", datetime: "", type: "foo", payload: {}, muted: false } },
     ];
     store.runsTotal = 1;
 

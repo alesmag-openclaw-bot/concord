@@ -1,4 +1,4 @@
-export type RunState = "NOT_STARTED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "ABORTED" | "TIMED_OUT" | "WAIT_FOR_OFFPEAK" | "PENDING_INPUT" | "SUPERSEDED";
+export type RunState = "NOT_STARTED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "ABORTED" | "TIMED_OUT" | "WAIT_FOR_OFFPEAK" | "WAIT_FOR_QUOTA" | "PENDING_INPUT" | "SUPERSEDED";
 
 export interface PauseStateDto {
   readonly paused: boolean;
@@ -26,6 +26,17 @@ export interface RunFailureDto {
   readonly stack: string | null;
 }
 
+export interface QuotaWaitDto {
+  readonly resumeAt: string;
+  /** When the provider said its quota resets, as ISO 8601, or null when it
+   * said nothing from which a reset follows. */
+  readonly resetAt: string | null;
+  readonly since: string;
+  readonly attempts: number;
+  readonly providerId: string;
+  readonly message: string;
+}
+
 export interface RunActivityFrame {
   readonly runId: string;
   readonly consumerId: string;
@@ -42,6 +53,7 @@ export interface RunDto {
   readonly failure: RunFailureDto | null;
   readonly startedAt: string | null;
   readonly finishedAt: string | null;
+  readonly quotaWait: QuotaWaitDto | null;
   readonly event: EventDto;
 }
 

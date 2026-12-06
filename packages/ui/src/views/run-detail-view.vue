@@ -132,7 +132,7 @@ async function handleSubmit(formId: string, answers: AnswerMapDto): Promise<void
         <WH1 text="Run" />
         <StateBadge :state="run.state" />
         <button
-          v-if="run.state === 'RUNNING' || run.state === 'WAIT_FOR_OFFPEAK' || run.state === 'PENDING_INPUT'"
+          v-if="run.state === 'RUNNING' || run.state === 'WAIT_FOR_OFFPEAK' || run.state === 'WAIT_FOR_QUOTA' || run.state === 'PENDING_INPUT'"
           :disabled="store.isAborting(run.id)"
           class="inline-flex h-8 cursor-pointer items-center rounded-full border border-border px-4 font-heading text-xs font-medium text-error transition-colors hover:bg-error/10 disabled:cursor-not-allowed disabled:opacity-50"
           @click="handleAbort"
@@ -163,7 +163,33 @@ async function handleSubmit(formId: string, answers: AnswerMapDto): Promise<void
           <span class="font-semibold">Finished:</span> {{ formatDatetime(run.finishedAt) }}
           <span class="text-text-muted">(duration {{ formatDuration(run.startedAt, run.finishedAt) }})</span>
         </WP>
+        <WP v-else-if="run.state === 'WAIT_FOR_QUOTA'">
+          <span class="font-semibold">Finished:</span> waiting for provider quota…
+        </WP>
         <WP v-else-if="run.startedAt"><span class="font-semibold">Finished:</span> running…</WP>
+      </div>
+
+      <div v-if="run.state === 'WAIT_FOR_QUOTA' && run.quotaWait" class="mt-6">
+        <WH3 text="Waiting for provider quota" />
+        <p class="mt-1 font-text text-xs text-text-muted">
+          The model provider refused the run until its quota returns. The run starts again by itself at the next attempt; nothing needs to be done.
+        </p>
+        <div class="mt-2 space-y-1">
+          <WP><span class="font-semibold">Provider:</span> {{ run.quotaWait.providerId }}</WP>
+          <WP><span class="font-semibold">Message:</span> {{ run.quotaWait.message }}</WP>
+          <WP v-if="run.quotaWait.resetAt">
+            <span class="font-semibold">Quota resets at:</span> {{ formatDatetime(run.quotaWait.resetAt) }}
+          </WP>
+          <WP v-else>
+            <span class="font-semibold">Quota resets at:</span>
+            <span class="text-text-muted">not stated by the provider — the run is retried until the quota returns</span>
+          </WP>
+          <WP><span class="font-semibold">Next attempt:</span> {{ formatDatetime(run.quotaWait.resumeAt) }}</WP>
+          <WP>
+            <span class="font-semibold">Waiting since:</span> {{ formatDatetime(run.quotaWait.since) }}
+            <span class="text-text-muted">(attempt {{ run.quotaWait.attempts }})</span>
+          </WP>
+        </div>
       </div>
 
       <div v-if="run.failure" class="mt-6">
