@@ -72,6 +72,12 @@ npx concord-server     # binds 127.0.0.1:3000, SQLite at .concord/concord.db,
 CONCORD_API_PORT=5985 CONCORD_DATABASE_PATH=/var/lib/concord/concord.db npx concord-server
 ```
 
+The bundled dashboard's run page follows an agent run while it works: the
+model's thinking and text as they stream, each tool call with the command it
+runs or the file it touches and what it returned, and the lines around them.
+A run that is working opens with its Activity live. Activity is streamed, not
+stored, so a run opened after it finished has nothing to show.
+
 ### Embed and customize
 
 Create an `App` with `MakeApp()`, register the producers and consumers you

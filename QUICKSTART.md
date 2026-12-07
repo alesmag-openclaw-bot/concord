@@ -696,5 +696,6 @@ column.
 | SQLite schema + migrations | `packages/concord/src/infra/adapters/stores/sqlite/sqlite-database.ts` |
 | Runs that wait for provider quota | `packages/concord/src/domain/interactors/run-dispatcher.ts` (parking), `packages/concord/src/infra/adapters/scheduling/quota-wait-scheduler.ts` (waking), `packages/concord/src/infra/adapters/scheduling/provider-model-quota-schedule.ts` (reading the provider's reset time) |
 | Agent consumer schema | `packages/concord/src/infra/adapters/consumers/agents/agent-config-schema.ts` |
+| The dashboard's run Activity feed | `packages/ui/src/infra/run-activity-reducer.ts` (a run's session events become the feed's items), `packages/ui/src/components/run-activity.vue` (the feed and a tool call's card) |
 | `github-repos` context shape | `packages/concord/src/infra/adapters/producers/github/github-repos-context.ts` |
 | Library architecture overview | `README.md` |
