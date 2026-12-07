@@ -39,6 +39,11 @@ const showActivity = computed(() => {
   return state === "RUNNING" || state === "PENDING_INPUT" || activityItems.value.length > 0;
 });
 
+// Set once the page is gone. A browser reports a details element opened in
+// code with a toggle event a turn later; one that arrives after the page was
+// left must not subscribe a run nobody is watching.
+let disposed = false;
+
 onMounted(async () => {
   // Runs are reached by deep links (notifications, reloads) as often as by
   // in-app navigation, and the live Activity feed depends on the stream
@@ -50,11 +55,18 @@ onMounted(async () => {
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   }
+  // A run that is working on something is opened to be followed: its
+  // Activity is open from the start, streaming what the agent does.
+  if (isLiveState.value) {
+    activityOpen.value = true;
+    store.subscribeToRunActivity(props.id);
+  }
 });
 
 onUnmounted(() => {
   // Stop streaming this run's activity when navigating away; reduced items are
   // retained so re-opening is instant, subject to the reducer's rolling cap.
+  disposed = true;
   store.unsubscribeFromRunActivity(props.id);
   activityOpen.value = false;
 });
@@ -81,6 +93,9 @@ watch(
 // Toggling the <details> subscribes/unsubscribes through the existing
 // /api/stream socket so the broadcaster routes that run's frames to this tab.
 function handleActivityToggle(event: Event): void {
+  if (disposed) {
+    return;
+  }
   const details = event.target as HTMLDetailsElement;
   activityOpen.value = details.open;
   if (details.open) {
@@ -235,6 +250,7 @@ async function handleSubmit(formId: string, answers: AnswerMapDto): Promise<void
       <details
         v-if="showActivity"
         class="mt-6"
+        :open="activityOpen"
         @toggle="handleActivityToggle"
       >
         <summary class="flex cursor-pointer items-center gap-2 font-accent text-2xl text-primary">

@@ -1,114 +1,186 @@
 <script setup lang="ts">
-import { ref } from "vue";
-import type { ActivityItem } from "../infra/run-activity-reducer";
-import MarkdownContent from "./markdown-content.vue";
+import { onMounted, onUnmounted, ref } from "vue";
 
-defineProps<{
+import type { ActivityItem } from "../infra/run-activity-reducer";
+import ActivityTime from "./activity-time.vue";
+import MarkdownContent from "./markdown-content.vue";
+import RunActivityTool from "./run-activity-tool.vue";
+
+const props = defineProps<{
   items: ActivityItem[];
 }>();
 
-const expandedReasoning = ref<Set<string>>(new Set());
+// Thinking is shown as it streams; a reader who wants the feed shorter folds
+// a block away by its key.
+const foldedReasoning = ref<Set<string>>(new Set());
+
+// The feed follows its end while the reader is at the bottom of the page, and
+// stops the moment they scroll up to read something earlier.
+const following = ref(true);
+const root = ref<HTMLElement | null>(null);
+
+// How far from the bottom a reader may sit and still be followed.
+const FOLLOW_SLACK_PX = 80;
+
+let scrollParent: HTMLElement | null = null;
+let growthObserver: ResizeObserver | null = null;
 
 function toggleReasoning(key: string): void {
-  const next = new Set(expandedReasoning.value);
+  const next = new Set(foldedReasoning.value);
   if (next.has(key)) {
     next.delete(key);
   } else {
     next.add(key);
   }
-  expandedReasoning.value = next;
+  foldedReasoning.value = next;
 }
 
-function formatTime(at: string): string {
-  const date = new Date(at);
-  const ms = String(date.getMilliseconds()).padStart(3, "0");
-  return date.toLocaleTimeString(undefined, { hour12: false }) + "." + ms;
+function trackScroll(): void {
+  following.value = isAtBottom(scrollParent ?? document.documentElement);
 }
+
+// Keeps the end of the feed in view. A feed that is not on screen — its
+// section is closed — has no end to keep in view.
+function follow(): void {
+  const element = root.value;
+  if (!following.value || element === null || element.getClientRects().length === 0) {
+    return;
+  }
+  if (scrollParent === null) {
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    return;
+  }
+  scrollParent.scrollTop = scrollParent.scrollHeight;
+}
+
+function isAtBottom(container: HTMLElement): boolean {
+  return container.scrollHeight - container.scrollTop - container.clientHeight <= FOLLOW_SLACK_PX;
+}
+
+// The element the feed scrolls with: the nearest ancestor that scrolls on its
+// own, or none when the page itself is what scrolls.
+function findScrollParent(element: HTMLElement): HTMLElement | null {
+  let ancestor = element.parentElement;
+  while (ancestor !== null) {
+    const overflowY = window.getComputedStyle(ancestor).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll") {
+      return ancestor;
+    }
+    ancestor = ancestor.parentElement;
+  }
+  return null;
+}
+
+// A stream block nobody can read yet — one that has ended with no text —
+// takes no room.
+function isVisible(item: ActivityItem): boolean {
+  if ((item.itemType === "text" || item.itemType === "reasoning") && item.text.length === 0 && !item.streaming) {
+    return false;
+  }
+  return true;
+}
+
+onMounted(() => {
+  if (root.value === null) {
+    return;
+  }
+  scrollParent = findScrollParent(root.value);
+  if (scrollParent !== null) {
+    scrollParent.addEventListener("scroll", trackScroll, { passive: true });
+  } else {
+    window.addEventListener("scroll", trackScroll, { passive: true });
+  }
+  // Every growth of the feed — a new line, a longer block, the section being
+  // opened — is a moment to keep its end in view.
+  if (typeof ResizeObserver !== "undefined") {
+    growthObserver = new ResizeObserver(() => follow());
+    growthObserver.observe(root.value);
+  }
+});
+
+onUnmounted(() => {
+  growthObserver?.disconnect();
+  if (scrollParent !== null) {
+    scrollParent.removeEventListener("scroll", trackScroll);
+  } else {
+    window.removeEventListener("scroll", trackScroll);
+  }
+});
 </script>
 
 <template>
-  <div class="space-y-2">
-    <div
-      v-for="item in items"
-      :key="item.key"
-    >
-      <!-- Assistant text bubble -->
-      <div v-if="item.itemType === 'text'" class="flex items-start gap-2">
-        <span class="shrink-0 pt-0.5 font-mono text-xs text-text-muted">{{ formatTime(item.at) }}</span>
-        <div class="flex-1 rounded-lg bg-primary/5 px-3 py-2 text-sm text-text whitespace-pre-wrap">{{ item.text }}</div>
-      </div>
-
-      <!-- Tool card -->
-      <div v-else-if="item.itemType === 'tool'" class="flex items-start gap-2">
-        <span class="shrink-0 pt-0.5 font-mono text-xs text-text-muted">{{ formatTime(item.at) }}</span>
-        <div class="flex-1 rounded-lg border border-border bg-surface px-3 py-2">
-          <div class="flex items-center gap-2">
-            <span class="font-mono text-xs font-medium text-text">{{ item.toolName }}</span>
-            <span
-              class="rounded px-1.5 py-0.5 text-xs font-medium"
-              :class="{
-                'bg-yellow-100 text-yellow-800': item.status === 'pending',
-                'bg-blue-100 text-blue-800': item.status === 'running',
-                'bg-green-100 text-green-800': item.status === 'completed',
-                'bg-red-100 text-red-800': item.status === 'error',
-              }"
-            >{{ item.status }}</span>
-          </div>
-          <pre v-if="item.input && Object.keys(item.input as object).length > 0" class="mt-2 overflow-x-auto rounded bg-background p-2 font-mono text-xs text-text-muted">{{ JSON.stringify(item.input, null, 2) }}</pre>
-          <pre v-if="item.output !== null" class="mt-2 overflow-x-auto rounded bg-background p-2 font-mono text-xs text-text">{{ item.output }}</pre>
-          <pre v-if="item.error !== null" class="mt-2 overflow-x-auto rounded bg-background p-2 font-mono text-xs text-error">{{ item.error }}</pre>
+  <div ref="root" class="space-y-2">
+    <template v-for="item in items" :key="item.key">
+      <!-- What the model says -->
+      <div v-if="item.itemType === 'text' && isVisible(item)" data-activity-entry class="flex items-start gap-2">
+        <ActivityTime :at="item.at" />
+        <div class="min-w-0 flex-1 whitespace-pre-wrap break-words rounded-lg bg-primary/5 px-3 py-2 text-sm text-text">
+          {{ item.text }}<span
+            v-if="item.streaming"
+            data-streaming-caret
+            class="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-primary align-middle"
+            aria-hidden="true"
+          ></span>
         </div>
       </div>
 
-      <!-- Reasoning (collapsed) -->
-      <div v-else-if="item.itemType === 'reasoning'" class="flex items-start gap-2">
-        <span class="shrink-0 pt-0.5 font-mono text-xs text-text-muted">{{ formatTime(item.at) }}</span>
-        <div class="flex-1">
+      <!-- What the model thinks, as it streams -->
+      <div v-else-if="item.itemType === 'reasoning' && isVisible(item)" data-activity-entry class="flex items-start gap-2">
+        <ActivityTime :at="item.at" />
+        <div class="min-w-0 flex-1 border-l-2 border-border py-0.5 pl-3">
           <button
-            class="text-xs text-text-muted hover:text-text"
+            class="cursor-pointer font-heading text-xs text-text-muted hover:text-text"
             @click="toggleReasoning(item.key)"
           >
-            {{ expandedReasoning.has(item.key) ? "▼" : "▶" }} Reasoning
+            {{ foldedReasoning.has(item.key) ? "Show thinking" : "Hide thinking" }}
           </button>
-          <pre
-            v-if="expandedReasoning.has(item.key)"
-            class="mt-1 overflow-x-auto rounded-lg bg-surface p-3 font-mono text-xs text-text-muted whitespace-pre-wrap"
-          >{{ item.text }}</pre>
+          <p v-if="!foldedReasoning.has(item.key)" class="whitespace-pre-wrap break-words text-sm text-text/75">
+            {{ item.text }}<span
+              v-if="item.streaming"
+              data-streaming-caret
+            class="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-primary align-middle"
+              aria-hidden="true"
+            ></span>
+          </p>
         </div>
       </div>
 
+      <!-- A tool call: what it does, how it stands, what it returned -->
+      <RunActivityTool v-else-if="item.itemType === 'tool'" :item="item" />
+
       <!-- Posted update (markdown) -->
-      <div v-else-if="item.itemType === 'run-update'" class="flex items-start gap-2">
-        <span class="shrink-0 pt-0.5 font-mono text-xs text-text-muted">{{ formatTime(item.at) }}</span>
-        <div class="flex-1 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-sm text-text">
+      <div v-else-if="item.itemType === 'run-update'" data-activity-entry class="flex items-start gap-2">
+        <ActivityTime :at="item.at" />
+        <div class="min-w-0 flex-1 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-sm text-text">
           <MarkdownContent :markdown="item.message" />
         </div>
       </div>
 
-      <!-- Part summary (one-line) -->
-      <div v-else-if="item.itemType === 'part-summary'" class="flex items-start gap-2">
-        <span class="shrink-0 pt-0.5 font-mono text-xs text-text-muted">{{ formatTime(item.at) }}</span>
-        <span class="text-xs text-text-muted italic">{{ item.summary }}</span>
-      </div>
-
       <!-- Session status marker -->
-      <div v-else-if="item.itemType === 'session-status'" class="flex items-center gap-2">
-        <span class="shrink-0 font-mono text-xs text-text-muted">{{ formatTime(item.at) }}</span>
+      <div v-else-if="item.itemType === 'session-status'" data-activity-entry class="flex items-center gap-2">
+        <ActivityTime :at="item.at" />
         <span
           class="rounded-full px-2 py-0.5 text-xs font-medium"
           :class="{
             'bg-blue-100 text-blue-800': item.label === 'busy',
             'bg-gray-100 text-gray-600': item.label === 'idle',
-            'bg-orange-100 text-orange-800': item.label === 'retrying',
+            'bg-orange-100 text-orange-800': !item.label.startsWith('busy') && !item.label.startsWith('idle'),
           }"
         >{{ item.label }}</span>
       </div>
 
-      <!-- Event line -->
-      <div v-else-if="item.itemType === 'event-line'" class="flex items-start gap-2">
-        <span class="shrink-0 pt-0.5 font-mono text-xs text-text-muted">{{ formatTime(item.at) }}</span>
-        <span class="text-xs text-text-muted">{{ item.label }}</span>
+      <!-- One line about the run: started, finished, retrying, a failure -->
+      <div v-else-if="item.itemType === 'event-line'" data-activity-entry class="flex items-start gap-2">
+        <ActivityTime :at="item.at" />
+        <span
+          class="min-w-0 flex-1 break-words text-xs"
+          :class="{
+            'text-text-muted': item.tone === 'info',
+            'text-orange-700': item.tone === 'warn',
+            'text-error': item.tone === 'error',
+          }"
+        >{{ item.label }}</span>
       </div>
-    </div>
+    </template>
   </div>
 </template>

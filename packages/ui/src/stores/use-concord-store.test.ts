@@ -962,8 +962,9 @@ describe("useConcordStore — run activity", () => {
   }
 
   function textPartFrame(runId: string, partId: string, delta: string, at: string): StreamFrame<RunActivityFrame> {
-    return makeActivityFrame(runId, "message.part.updated", at, {
-      part: { sessionID: "sess-1", id: partId, type: "text" },
+    return makeActivityFrame(runId, "session.text.delta", at, {
+      assistantMessageID: partId,
+      ordinal: 0,
       delta,
     });
   }

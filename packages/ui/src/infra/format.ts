@@ -9,6 +9,16 @@ export function formatDatetime(iso: string): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
 }
 
+// The time of day of an instant, for the lines of a live feed.
+export function formatTimeOfDay(iso: string): string {
+  return new Date(iso).toLocaleTimeString(undefined, { hour12: false });
+}
+
+// The milliseconds of an instant, three digits.
+export function formatMilliseconds(iso: string): string {
+  return String(new Date(iso).getMilliseconds()).padStart(3, "0");
+}
+
 export function formatDuration(startIso: string, endIso: string): string {
   const ms = new Date(endIso).getTime() - new Date(startIso).getTime();
   if (ms < 0 || Number.isNaN(ms)) {
