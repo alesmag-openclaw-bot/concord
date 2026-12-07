@@ -1,6 +1,6 @@
 {
   "name": "@walde.ai/concord",
-  "version": "0.2.17",
+  "version": "0.2.18",
   "description": "Concord — event-driven orchestration engine for agent-based software factories",
   "license": "MIT",
   "repository": {
